@@ -16,7 +16,8 @@ import {
   Truck,
   Zap,
 } from "lucide-react";
-import type { Product } from "@/types";
+import type { FarmProductListing, Product } from "@/types";
+import { useCart } from "@/contexts/CartContext";
 import { CATEGORY_BY_ID, categoryKind } from "@/data/categories";
 import { useActivity } from "@/contexts/ActivityContext";
 import { useShoppingActions } from "@/hooks/useShoppingActions";
@@ -25,6 +26,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { useAuthPrompt } from "@/contexts/AuthPromptContext";
 import { useToast } from "@/contexts/NotificationContext";
 import { ProductGallery } from "./product-gallery";
+import { AvailableFarms } from "./available-farms";
 import { ProductRail } from "@/components/home/product-rail";
 import { Rating, RatingBar } from "@/components/ui/rating";
 import { Price } from "@/components/ui/price";
@@ -52,17 +54,23 @@ function BuyBox({ product }: { product: Product }) {
   const farm = product.sellerId ? farmBySlug[product.sellerId] : undefined;
   const minimumQuantity = product.prestaShop?.minimumQuantity ?? 1;
   const [variantId, setVariantId] = useState(product.variants.find((v) => v.inStock)?.id ?? product.variants[0].id);
+  const [selectedListing, setSelectedListing] = useState<FarmProductListing | null>(null);
   const [qty, setQty] = useState(minimumQuantity);
+  const cart = useCart();
   const { addToCart, toggleWishlist } = useShoppingActions();
   const wishlist = useWishlist();
   const variant = product.variants.find((v) => v.id === variantId) ?? product.variants[0];
   const wished = wishlist.has(product.id);
-  const canPurchase =
-    variant.inStock &&
-    product.prestaShop?.active !== false &&
-    product.prestaShop?.availableForOrder !== false;
-  const maxQuantity = product.prestaShop?.quantity ?? variant.stockCount ?? 10;
-  const discount = calcDiscountPercent(variant.mrp, variant.price);
+  const effectivePrice = selectedListing ? selectedListing.sellingPrice : variant.price;
+  const effectiveMrp = selectedListing ? selectedListing.mrp : variant.mrp;
+  const effectiveStock = selectedListing ? selectedListing.stockQuantity : (product.prestaShop?.quantity ?? variant.stockCount ?? 10);
+  const canPurchase = selectedListing
+    ? selectedListing.stockQuantity >= selectedListing.minOrderQuantity && selectedListing.deliveryAvailable
+    : variant.inStock &&
+      product.prestaShop?.active !== false &&
+      product.prestaShop?.availableForOrder !== false;
+  const maxQuantity = effectiveStock;
+  const discount = calcDiscountPercent(effectiveMrp, effectivePrice);
   const { trackView } = useActivity();
 
   useEffect(() => {
@@ -98,10 +106,17 @@ function BuyBox({ product }: { product: Product }) {
 
       {/* Price block */}
       <div className="rounded-2xl border border-forest-50 bg-white p-5 shadow-soft">
-        <Price price={variant.price} mrp={variant.mrp} size="xl" />
+        <Price price={effectivePrice} mrp={effectiveMrp} size="xl" />
         {discount > 0 && (
           <p className="mt-1 text-xs font-semibold text-success">
-            You save {formatPrice(variant.mrp - variant.price)} ({discount}%) vs. supermarket M.R.P.
+            You save {formatPrice(effectiveMrp - effectivePrice)} ({discount}%) vs. M.R.P.
+          </p>
+        )}
+        {selectedListing && (
+          <p className="mt-1 text-xs font-semibold text-forest-800">
+            Selected farm: {selectedListing.farmName}
+            {selectedListing.farmLocation ? ` (${selectedListing.farmLocation})` : ""}
+            {` · ${selectedListing.stockQuantity} available`}
           </p>
         )}
         <p className="mt-1 text-xs text-graymute">{variant.name}</p>
@@ -158,7 +173,28 @@ function BuyBox({ product }: { product: Product }) {
         <div className="mt-3 flex gap-2.5">
           <motion.button
             whileTap={{ scale: 0.97 }}
-            onClick={() => addToCart(product.id, variant.id, qty)}
+            onClick={() => {
+              if (selectedListing) {
+                const res = cart.addItem(product.id, variant.id, qty, {
+                  farmListingId: selectedListing.id,
+                  vendorId: selectedListing.vendorId,
+                  farmId: selectedListing.farmId,
+                  farmSlug: selectedListing.farmSlug,
+                  farmName: selectedListing.farmName,
+                  listingPrice: selectedListing.sellingPrice,
+                  listingMrp: selectedListing.mrp,
+                  stockQuantity: selectedListing.stockQuantity,
+                });
+                if (res.ok) {
+                  cart.openDrawer();
+                  toast({ title: res.message });
+                } else {
+                  toast({ kind: "error", title: res.message });
+                }
+                return;
+              }
+              addToCart(product.id, variant.id, qty);
+            }}
             disabled={!canPurchase}
             className="inline-flex h-12 flex-1 items-center justify-center gap-2 rounded-2xl bg-forest-900 text-sm font-bold text-white shadow-soft transition hover:bg-forest-800 disabled:cursor-not-allowed disabled:bg-gray-300"
           >
@@ -168,7 +204,24 @@ function BuyBox({ product }: { product: Product }) {
           <motion.button
             whileTap={{ scale: 0.97 }}
             onClick={() => {
-              addToCart(product.id, variant.id, qty, { silent: true });
+              if (selectedListing) {
+                const res = cart.addItem(product.id, variant.id, qty, {
+                  farmListingId: selectedListing.id,
+                  vendorId: selectedListing.vendorId,
+                  farmId: selectedListing.farmId,
+                  farmSlug: selectedListing.farmSlug,
+                  farmName: selectedListing.farmName,
+                  listingPrice: selectedListing.sellingPrice,
+                  listingMrp: selectedListing.mrp,
+                  stockQuantity: selectedListing.stockQuantity,
+                });
+                if (!res.ok) {
+                  toast({ kind: "error", title: res.message });
+                  return;
+                }
+              } else {
+                addToCart(product.id, variant.id, qty, { silent: true });
+              }
               if (!isAuthenticated) {
                 showAuthPrompt({ kind: "checkout", returnTo: "/checkout" });
                 return;
@@ -238,6 +291,13 @@ function BuyBox({ product }: { product: Product }) {
             </span>
           )}
         </div>}
+
+        <AvailableFarms
+          product={product}
+          variant={variant}
+          selectedListingId={selectedListing?.id}
+          onSelectListing={setSelectedListing}
+        />
       </div>
     </div>
   );

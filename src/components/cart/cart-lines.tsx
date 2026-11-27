@@ -111,26 +111,40 @@ export function CartRow({ line }: { line: CartLine }) {
 
 /** Group rows by seller when verified seller data exists; otherwise show the store. */
 export function CartBySeller({ lines }: { lines: CartLine[] }) {
-  const groups = lines.reduce<Record<string, CartLine[]>>((acc, line) => {
-    const key = line.product.sellerId;
-    (acc[key] ??= []).push(line);
+  const groups = lines.reduce<
+    Record<string, { farmName: string; farmSlug?: string; items: CartLine[] }>
+  >((acc, line) => {
+    const key = line.farmId ?? (line.product.sellerId || "store");
+    const farmName = line.farmName || line.product.sellerId || "Agro";
+    if (!acc[key]) {
+      acc[key] = { farmName, farmSlug: line.farmSlug, items: [] };
+    }
+    acc[key].items.push(line);
     return acc;
   }, {});
 
   return (
     <div className="space-y-5">
-      {Object.entries(groups).map(([sellerId, groupLines]) => (
-        <section key={sellerId || "store"} aria-label={`Basket items from ${sellerId || "Agro"}`}>
+      {Object.entries(groups).map(([groupKey, group]) => (
+        <section key={groupKey} aria-label={`Basket items from ${group.farmName}`}>
           <div className="mb-2.5 flex items-center justify-between">
-            <p className="text-sm font-bold text-charcoal">
-              {sellerId ? sellerId : "Agro"}
-            </p>
+            <div className="flex items-center gap-2">
+              <p className="text-sm font-bold text-charcoal">{group.farmName}</p>
+              {group.farmSlug && (
+                <Link
+                  href={`/farms/${group.farmSlug}`}
+                  className="text-xs font-semibold text-forest-700 hover:underline"
+                >
+                  View farm
+                </Link>
+              )}
+            </div>
             <span className="text-xs font-semibold text-forest-700">
-              {groupLines.length} {groupLines.length === 1 ? "item" : "items"}
+              {group.items.length} {group.items.length === 1 ? "item" : "items"}
             </span>
           </div>
           <ul className="space-y-3">
-            {groupLines.map((line) => (
+            {group.items.map((line) => (
               <CartRow key={line.id} line={line} />
             ))}
           </ul>

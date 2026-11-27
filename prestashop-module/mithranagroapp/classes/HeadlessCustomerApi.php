@@ -45,6 +45,12 @@ class HeadlessCustomerApi
     {
         $this->assertIntegrationSecret();
 
+        if (is_string($action) && strpos($action, 'ops:') === 0) {
+            require_once __DIR__ . '/OperationalMarketplaceApi.php';
+            $opsApi = new OperationalMarketplaceApi();
+            return $opsApi->handle($action, $body);
+        }
+
         switch ($action) {
             case 'login':
                 return $this->login($body);
@@ -94,6 +100,22 @@ class HeadlessCustomerApi
                 return $this->listFarms();
             case 'farms:get':
                 return $this->getFarm($body);
+            case 'marketplace:listings':
+                return $this->listMarketplaceListings($body);
+            case 'coupons:validate':
+                return $this->validateCouponEndpoint($body);
+            case 'vendor:listings:list':
+                return $this->listVendorListings();
+            case 'vendor:listings:save':
+                return $this->saveVendorListing($body);
+            case 'vendor:suborders:list':
+                return $this->listVendorSubOrders();
+            case 'vendor:suborders:update-status':
+                return $this->updateVendorSubOrderStatus($body);
+            case 'admin:approvals:list':
+                return $this->listAdminApprovals();
+            case 'admin:approvals:decide':
+                return $this->decideAdminApproval($body);
             default:
                 throw new MithranAgroApiException('not_found', 404);
         }
@@ -888,11 +910,22 @@ class HeadlessCustomerApi
         $customer = $this->authenticatedCustomer();
         $address = $this->deliveryAddress($body['addressId'] ?? null, $customer);
         $cart = $this->buildCart($body['items'] ?? null, $customer, $address);
-        $total = (float) $cart->getOrderTotal(true, Cart::BOTH);
-        if (!is_finite($total) || $total <= 0) {
+        $rawTotal = (float) $cart->getOrderTotal(true, Cart::BOTH);
+        if (!is_finite($rawTotal) || $rawTotal <= 0) {
             $cart->delete();
             throw new MithranAgroApiException('stock_changed', 409);
         }
+        $couponCode = is_string($body['couponCode'] ?? null) ? strtoupper(trim((string) $body['couponCode'])) : '';
+        $couponDiscount = 0.0;
+        if ($couponCode !== '') {
+            $couponResult = $this->evaluateCouponServerSide($couponCode, $rawTotal);
+            if (!$couponResult['ok']) {
+                $cart->delete();
+                throw new MithranAgroApiException('invalid_input', 400);
+            }
+            $couponDiscount = (float) $couponResult['discount'];
+        }
+        $total = max(0.0, round($rawTotal - $couponDiscount, 2));
         if (!$cart->delete()) {
             throw new MithranAgroApiException('unavailable', 503);
         }
@@ -900,7 +933,10 @@ class HeadlessCustomerApi
         return [
             'success' => true,
             'quote' => [
-                'total' => round($total, 2),
+                'subtotal' => round($rawTotal, 2),
+                'discount' => round($couponDiscount, 2),
+                'couponCode' => $couponCode !== '' ? $couponCode : null,
+                'total' => $total,
                 'currency' => 'INR',
             ],
         ];
@@ -941,6 +977,7 @@ class HeadlessCustomerApi
         $orderCreationStarted = false;
         $claimToken = $claim['claim_token'];
         try {
+            $this->assertCheckoutFulfillmentClassified(is_array($body['items'] ?? null) ? $body['items'] : []);
             $cart = $this->buildCart($body['items'] ?? null, $customer, $address);
             if (!$this->setIdempotencyCart(
                 (int) $customer->id,
@@ -1009,6 +1046,10 @@ class HeadlessCustomerApi
             if (!$this->completeIdempotency((int) $customer->id, $keyHash, $orderId, $claimToken)) {
                 throw new MithranAgroApiException('unavailable', 503);
             }
+            $this->recordOrderSubOrdersTransactionally(
+                $order,
+                is_array($body['items'] ?? null) ? $body['items'] : []
+            );
             $this->appendCustomerNotification(
                 (int) $customer->id,
                 'order-' . $orderId,
@@ -1516,10 +1557,640 @@ class HeadlessCustomerApi
             ],
             'invoiceNo' => $invoiceNumber > 0 ? (string) $invoiceNumber : 'Not issued',
             'tracking' => $tracking,
+            'subOrders' => $this->orderSubOrdersPayload((int) $order->id, (string) $order->reference),
+            'deliveryAssignment' => $this->orderDeliveryAssignmentPayload((int) $order->id),
+            'deliveryBatches' => $this->orderDeliveryBatchesPayload((int) $order->id),
             'canCancel' => false,
             'canReturn' => false,
             'deliveryPartner' => $carrierName,
         ];
+    }
+
+    /**
+     * Rejects checkout eligibility before order creation if any selected farm listing
+     * has a missing or invalid fulfillment_category. Never silently assigns a category.
+     */
+    private function assertCheckoutFulfillmentClassified(array $requestedItems)
+    {
+        $db = Db::getInstance();
+        foreach ($requestedItems as $reqItem) {
+            if (!is_array($reqItem)) {
+                continue;
+            }
+            $listingId = (int) ($reqItem['farmListingId'] ?? 0);
+            if ($listingId < 1) {
+                continue;
+            }
+            $listingRow = $db->getRow(
+                'SELECT `id_listing`, `fulfillment_category`, `approval_status`, `active`
+                 FROM `' . _DB_PREFIX_ . 'mithranagro_farm_listing`
+                 WHERE `id_listing` = ' . $listingId
+            );
+            $cat = is_array($listingRow) ? trim((string) ($listingRow['fulfillment_category'] ?? '')) : '';
+            if (!is_array($listingRow) || !in_array($cat, ['fresh_produce', 'warehouse'], true)) {
+                throw new MithranAgroApiException('unclassified_fulfillment_category', 409);
+            }
+        }
+    }
+
+    /**
+     * Atomically creates farm/vendor sub-orders and decrements farm listing stock
+     * for a newly validated parent order. Deduplicates by id_order so retries never
+     * produce duplicate sub-orders.
+     */
+    private function recordOrderSubOrdersTransactionally($order, array $requestedItems)
+    {
+        $orderId = (int) $order->id;
+        if ($orderId < 1) {
+            return;
+        }
+
+        $db = Db::getInstance();
+        $existingCount = (int) $db->getValue(
+            'SELECT COUNT(*) FROM `' . _DB_PREFIX_ . 'mithranagro_suborder` WHERE `id_order` = ' . $orderId
+        );
+        if ($existingCount > 0) {
+            return;
+        }
+
+        // Index requested farmListingId / farmId by productId for accurate farm routing
+        $requestedByProduct = [];
+        foreach ($requestedItems as $reqItem) {
+            if (!is_array($reqItem)) {
+                continue;
+            }
+            $pid = (int) ($reqItem['productId'] ?? 0);
+            if ($pid < 1) {
+                continue;
+            }
+            $requestedByProduct[$pid][] = [
+                'farmListingId' => (int) ($reqItem['farmListingId'] ?? 0),
+                'farmId' => (int) ($reqItem['farmId'] ?? 0),
+                'vendorId' => (int) ($reqItem['vendorId'] ?? 0),
+            ];
+        }
+
+        $farmNameCache = [];
+        $resolveFarmName = function ($farmId) use ($db, &$farmNameCache) {
+            $farmId = (int) $farmId;
+            if ($farmId < 1) {
+                return 'Agro Partner Farm';
+            }
+            if (isset($farmNameCache[$farmId])) {
+                return $farmNameCache[$farmId];
+            }
+            $name = (string) $db->getValue(
+                'SELECT `name` FROM `' . _DB_PREFIX_ . 'mithranagro_farm` WHERE `id_farm` = ' . $farmId
+            );
+            $farmNameCache[$farmId] = $name !== '' ? $name : 'Agro Partner Farm';
+
+            return $farmNameCache[$farmId];
+        };
+
+        $groups = [];
+        foreach ($order->getProducts() as $row) {
+            $productId = (int) ($row['product_id'] ?? 0);
+            $quantity = (int) ($row['product_quantity'] ?? 0);
+            if ($productId < 1 || $quantity < 1) {
+                continue;
+            }
+            $unitPrice = round((float) ($row['unit_price_tax_incl'] ?? 0), 2);
+            $mrp = $unitPrice;
+            $lineTotal = round((float) ($row['total_price_tax_incl'] ?? ($unitPrice * $quantity)), 2);
+            $productName = (string) ($row['product_name'] ?? 'Product #' . $productId);
+
+            $hint = !empty($requestedByProduct[$productId]) ? array_shift($requestedByProduct[$productId]) : null;
+            $listingId = is_array($hint) ? (int) $hint['farmListingId'] : 0;
+            $farmId = is_array($hint) ? (int) $hint['farmId'] : 0;
+            $vendorId = is_array($hint) ? (int) $hint['vendorId'] : 0;
+
+            $fulfillmentCategory = null;
+            if ($listingId > 0) {
+                $listingRow = $db->getRow(
+                    'SELECT `id_listing`, `id_vendor`, `id_farm`, `mrp`, `fulfillment_category` FROM `' . _DB_PREFIX_ . 'mithranagro_farm_listing`
+                     WHERE `id_listing` = ' . $listingId . ' AND `id_product` = ' . $productId
+                );
+                if (is_array($listingRow)) {
+                    $vendorId = (int) $listingRow['id_vendor'];
+                    $farmId = (int) $listingRow['id_farm'];
+                    if ((float) ($listingRow['mrp'] ?? 0) > 0) {
+                        $mrp = round((float) $listingRow['mrp'], 2);
+                    }
+                    $cat = trim((string) ($listingRow['fulfillment_category'] ?? ''));
+                    if (in_array($cat, ['fresh_produce', 'warehouse'], true)) {
+                        $fulfillmentCategory = $cat;
+                    }
+                } else {
+                    $listingId = 0;
+                }
+            }
+
+            if ($farmId < 1) {
+                $fallbackListing = $db->getRow(
+                    'SELECT `id_listing`, `id_vendor`, `id_farm`, `mrp`, `fulfillment_category` FROM `' . _DB_PREFIX_ . 'mithranagro_farm_listing`
+                     WHERE `id_product` = ' . $productId . ' AND `active` = 1 AND `approval_status` = \'approved\'
+                     ORDER BY `id_listing` ASC'
+                );
+                if (is_array($fallbackListing)) {
+                    $listingId = (int) $fallbackListing['id_listing'];
+                    $vendorId = (int) $fallbackListing['id_vendor'];
+                    $farmId = (int) $fallbackListing['id_farm'];
+                    if ((float) ($fallbackListing['mrp'] ?? 0) > 0) {
+                        $mrp = round((float) $fallbackListing['mrp'], 2);
+                    }
+                    $cat = trim((string) ($fallbackListing['fulfillment_category'] ?? ''));
+                    if (in_array($cat, ['fresh_produce', 'warehouse'], true)) {
+                        $fulfillmentCategory = $cat;
+                    }
+                }
+            }
+
+            if ($farmId < 1) {
+                $farmProductRow = $db->getRow(
+                    'SELECT fp.`id_farm`, f.`id_vendor`
+                     FROM `' . _DB_PREFIX_ . 'mithranagro_farm_product` fp
+                     LEFT JOIN `' . _DB_PREFIX_ . 'mithranagro_farm` f ON f.`id_farm` = fp.`id_farm`
+                     WHERE fp.`id_product` = ' . $productId . '
+                     ORDER BY fp.`id_farm` ASC'
+                );
+                if (is_array($farmProductRow)) {
+                    $farmId = (int) $farmProductRow['id_farm'];
+                    $vendorId = (int) ($farmProductRow['id_vendor'] ?? 0);
+                }
+            }
+
+            // Never silently classify an unknown/unclassified listing as fresh_produce OR warehouse.
+            if ($fulfillmentCategory === null) {
+                PrestaShopLogger::addLog(
+                    'Mithran Agro order #' . $orderId . ' product #' . $productId
+                    . ' has missing or invalid fulfillment_category; Super Admin classification required.',
+                    2
+                );
+                throw new MithranAgroApiException('unclassified_fulfillment_category', 409);
+            }
+
+            $groupKey = $vendorId . ':' . $farmId;
+            if (!isset($groups[$groupKey])) {
+                $groups[$groupKey] = [
+                    'id_vendor' => $vendorId,
+                    'id_farm' => $farmId,
+                    'farm_name' => $resolveFarmName($farmId),
+                    'subtotal' => 0.0,
+                    'items' => [],
+                ];
+            }
+            $groups[$groupKey]['subtotal'] = round($groups[$groupKey]['subtotal'] + $lineTotal, 2);
+            $groups[$groupKey]['items'][] = [
+                'id_listing' => $listingId,
+                'id_product' => $productId,
+                'product_name' => $productName,
+                'quantity' => $quantity,
+                'unit_price' => $unitPrice,
+                'mrp' => max($unitPrice, $mrp),
+                'line_total' => $lineTotal,
+                'fulfillment_category' => $fulfillmentCategory,
+            ];
+        }
+
+        if (empty($groups)) {
+            return;
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $orderDiscountTotal = round((float) ($order->total_discounts_tax_incl ?? 0), 2);
+        $groupsSubtotalSum = 0.0;
+        foreach ($groups as $g) {
+            $groupsSubtotalSum += (float) $g['subtotal'];
+        }
+
+        $initialTrackingJson = json_encode([
+            [
+                'status' => 'placed',
+                'note' => 'Order placed and awaiting farm confirmation.',
+                'timestamp' => $now,
+            ],
+        ]);
+
+        $deliveryPincode = '';
+        if (isset($order->delivery_pincode) && is_string($order->delivery_pincode)) {
+            $deliveryPincode = trim($order->delivery_pincode);
+        } elseif (!empty($order->id_address_delivery) && class_exists('Address')) {
+            $addrObj = new Address((int) $order->id_address_delivery);
+            if (Validate::isLoadedObject($addrObj)) {
+                $deliveryPincode = trim((string) $addrObj->postcode);
+            }
+        }
+        $isLocalCoimbatore = 0;
+        $destinationArea = '';
+        if ($deliveryPincode !== '') {
+            $pinRow = $db->getRow(
+                'SELECT p.`area_name`, z.`is_coimbatore_hub`
+                 FROM `' . _DB_PREFIX_ . 'mithranagro_serviceable_pincode` p
+                 LEFT JOIN `' . _DB_PREFIX_ . 'mithranagro_delivery_zone` z ON z.`id_zone` = p.`id_zone`
+                 WHERE p.`pincode` = \'' . pSQL($deliveryPincode) . '\''
+            );
+            if (is_array($pinRow)) {
+                $isLocalCoimbatore = (int) ($pinRow['is_coimbatore_hub'] ?? 0) === 1 ? 1 : 0;
+                $destinationArea = (string) ($pinRow['area_name'] ?? '');
+            }
+        }
+
+        $placedTs = !empty($order->date_add) ? strtotime((string) $order->date_add) : time();
+        if (!$placedTs) {
+            $placedTs = time();
+        }
+        $freshDeadlineAt = date('Y-m-d H:i:s', $placedTs + 86400);
+        $baseRef = !empty($order->reference) ? (string) $order->reference : (string) $orderId;
+
+        $db->execute('START TRANSACTION');
+        try {
+            $batchItemsByCategory = [];
+            foreach ($groups as $group) {
+                $subSubtotal = round((float) $group['subtotal'], 2);
+                $subDiscount = ($orderDiscountTotal > 0 && $groupsSubtotalSum > 0)
+                    ? round($orderDiscountTotal * ($subSubtotal / $groupsSubtotalSum), 2)
+                    : 0.0;
+                $subTotal = max(0.0, round($subSubtotal - $subDiscount, 2));
+
+                $insertedSub = $db->insert('mithranagro_suborder', [
+                    'id_order' => $orderId,
+                    'id_vendor' => (int) $group['id_vendor'],
+                    'id_farm' => (int) $group['id_farm'],
+                    'farm_name' => pSQL((string) $group['farm_name']),
+                    'status' => 'placed',
+                    'subtotal' => $subSubtotal,
+                    'discount' => $subDiscount,
+                    'total' => $subTotal,
+                    'tracking_json' => pSQL((string) $initialTrackingJson),
+                    'date_add' => pSQL($now),
+                    'date_upd' => pSQL($now),
+                ]);
+                if (!$insertedSub) {
+                    throw new RuntimeException('Failed to insert suborder');
+                }
+                $subOrderId = (int) $db->Insert_ID();
+
+                foreach ($group['items'] as $item) {
+                    if ((int) $item['id_listing'] > 0) {
+                        $updatedStock = $db->execute(
+                            'UPDATE `' . _DB_PREFIX_ . 'mithranagro_farm_listing`
+                             SET `stock_quantity` = GREATEST(0, `stock_quantity` - ' . (int) $item['quantity'] . '),
+                                 `date_upd` = \'' . pSQL($now) . '\'
+                             WHERE `id_listing` = ' . (int) $item['id_listing']
+                        );
+                        if (!$updatedStock) {
+                            throw new RuntimeException('Failed to decrement farm listing stock');
+                        }
+                    }
+                    $insertedItem = $db->insert('mithranagro_suborder_item', [
+                        'id_suborder' => $subOrderId,
+                        'id_order' => $orderId,
+                        'id_product' => (int) $item['id_product'],
+                        'id_listing' => (int) $item['id_listing'],
+                        'product_name' => pSQL($item['product_name']),
+                        'quantity' => (int) $item['quantity'],
+                        'unit_price' => (float) $item['unit_price'],
+                        'mrp' => (float) $item['mrp'],
+                        'line_total' => (float) $item['line_total'],
+                    ]);
+                    if (!$insertedItem) {
+                        throw new RuntimeException('Failed to insert suborder item');
+                    }
+                    $subOrderItemId = (int) $db->Insert_ID();
+
+                    $cat = $item['fulfillment_category'] === 'warehouse' ? 'warehouse' : 'fresh_produce';
+                    $batchItemsByCategory[$cat][] = [
+                        'id_suborder' => $subOrderId,
+                        'id_suborder_item' => $subOrderItemId,
+                        'id_product' => (int) $item['id_product'],
+                        'id_vendor' => (int) $group['id_vendor'],
+                        'id_farm' => (int) $group['id_farm'],
+                        'quantity' => (int) $item['quantity'],
+                    ];
+                }
+            }
+
+            // Unified Parent-Order Delivery Assignment record (1 active partner per parent order)
+            $insertedDelivery = $db->insert('mithranagro_order_delivery', [
+                'id_order' => $orderId,
+                'id_delivery_partner' => 0,
+                'delivery_pincode' => pSQL($deliveryPincode),
+                'assignment_mode' => 'manual',
+                'status' => 'unassigned',
+                'assigned_by' => 0,
+                'date_assigned' => null,
+                'date_upd' => pSQL($now),
+            ]);
+            if (!$insertedDelivery) {
+                throw new RuntimeException('Failed to insert parent order delivery record');
+            }
+            $orderDeliveryId = (int) $db->Insert_ID();
+
+            foreach ($batchItemsByCategory as $cat => $bItems) {
+                $isFresh = ($cat === 'fresh_produce');
+                $insertedBatch = $db->insert('mithranagro_delivery_batch', [
+                    'id_order' => $orderId,
+                    'id_order_delivery' => $orderDeliveryId,
+                    'batch_code' => pSQL($baseRef . ($isFresh ? '-FRESH' : '-WH')),
+                    'category' => pSQL($cat),
+                    'origin_type' => $isFresh ? 'farm_shop' : 'coimbatore_warehouse',
+                    'status' => $isFresh ? 'pending_collection' : 'awaiting_warehouse',
+                    'sla_deadline_at' => $isFresh ? pSQL($freshDeadlineAt) : null,
+                    'delivered_at' => null,
+                    'proof_note' => '',
+                    'date_add' => pSQL($now),
+                    'date_upd' => pSQL($now),
+                ]);
+                if (!$insertedBatch) {
+                    throw new RuntimeException('Failed to insert delivery batch');
+                }
+                $batchId = (int) $db->Insert_ID();
+
+                foreach ($bItems as $bi) {
+                    $insertedBi = $db->insert('mithranagro_batch_item', [
+                        'id_batch' => $batchId,
+                        'id_order' => $orderId,
+                        'id_suborder' => (int) $bi['id_suborder'],
+                        'id_suborder_item' => (int) $bi['id_suborder_item'],
+                        'id_product' => (int) $bi['id_product'],
+                        'id_vendor' => (int) $bi['id_vendor'],
+                        'id_farm' => (int) $bi['id_farm'],
+                        'quantity' => (int) $bi['quantity'],
+                        'collection_status' => 'pending',
+                        'seller_handover_at' => null,
+                        'seller_handover_by' => 0,
+                        'collected_at' => null,
+                        'date_upd' => pSQL($now),
+                    ]);
+                    if (!$insertedBi) {
+                        throw new RuntimeException('Failed to insert delivery batch item');
+                    }
+                }
+
+                if (!$isFresh) {
+                    $insertedWh = $db->insert('mithranagro_warehouse_dispatch', [
+                        'id_batch' => $batchId,
+                        'id_order' => $orderId,
+                        'origin_hub' => 'Coimbatore Central Warehouse',
+                        'is_local_coimbatore' => $isLocalCoimbatore,
+                        'destination_pincode' => pSQL($deliveryPincode),
+                        'destination_area' => pSQL($destinationArea),
+                        'status' => 'awaiting_packing',
+                        'transport_carrier' => '',
+                        'transport_reference' => '',
+                        'dispatched_at' => null,
+                        'arrived_at' => null,
+                        'handed_over_at' => null,
+                        'handed_over_by' => 0,
+                        'notes' => '',
+                        'date_add' => pSQL($now),
+                        'date_upd' => pSQL($now),
+                    ]);
+                    if (!$insertedWh) {
+                        throw new RuntimeException('Failed to insert Coimbatore warehouse dispatch');
+                    }
+                }
+            }
+
+            $db->execute('COMMIT');
+        } catch (Throwable $e) {
+            $db->execute('ROLLBACK');
+            PrestaShopLogger::addLog(
+                'Mithran Agro suborder transaction rolled back for order #' . $orderId . '.',
+                3
+            );
+        }
+    }
+
+    private function orderSubOrdersPayload($orderId, $orderReference = '')
+    {
+        $orderId = (int) $orderId;
+        if ($orderId < 1) {
+            return [];
+        }
+
+        $db = Db::getInstance();
+        $rows = $db->executeS(
+            'SELECT s.`id_suborder`, s.`id_order`, s.`id_vendor`, s.`id_farm`,
+                    s.`farm_name` AS `suborder_farm_name`, s.`status`, s.`subtotal`,
+                    s.`discount`, s.`total`, s.`tracking_json`, s.`date_upd`,
+                    f.`name` AS `farm_name`, f.`slug` AS `farm_slug`, f.`location` AS `farm_location`,
+                    v.`business_name` AS `vendor_name`,
+                    da.`id_delivery_partner`, da.`status` AS `delivery_status`,
+                    dp.`full_name` AS `delivery_partner_name`, dp.`phone` AS `delivery_partner_phone`
+             FROM `' . _DB_PREFIX_ . 'mithranagro_suborder` s
+             LEFT JOIN `' . _DB_PREFIX_ . 'mithranagro_farm` f ON f.`id_farm` = s.`id_farm`
+             LEFT JOIN `' . _DB_PREFIX_ . 'mithranagro_vendor` v ON v.`id_vendor` = s.`id_vendor`
+             LEFT JOIN `' . _DB_PREFIX_ . 'mithranagro_delivery_assignment` da ON da.`id_suborder` = s.`id_suborder`
+             LEFT JOIN `' . _DB_PREFIX_ . 'mithranagro_delivery_partner` dp ON dp.`id_delivery_partner` = da.`id_delivery_partner`
+             WHERE s.`id_order` = ' . $orderId . '
+             ORDER BY s.`id_suborder` ASC'
+        );
+
+        if (!is_array($rows) || empty($rows)) {
+            return [];
+        }
+
+        $baseRef = $orderReference !== '' ? $orderReference : (string) $orderId;
+        $payload = [];
+        $seq = 1;
+        foreach ($rows as $row) {
+            $subId = (int) $row['id_suborder'];
+            $itemRows = $db->executeS(
+                'SELECT `id_suborder_item`, `id_order`, `id_listing`, `id_product`, `product_name`, `quantity`, `unit_price`, `mrp`, `line_total`
+                 FROM `' . _DB_PREFIX_ . 'mithranagro_suborder_item`
+                 WHERE `id_suborder` = ' . $subId . '
+                 ORDER BY `id_suborder_item` ASC'
+            );
+            $historyRows = $db->executeS(
+                'SELECT `status`, `note`, `actor_role`, `date_add`
+                 FROM `' . _DB_PREFIX_ . 'mithranagro_delivery_history`
+                 WHERE `id_suborder` = ' . $subId . '
+                 ORDER BY `id_history` ASC'
+            );
+
+            $subItems = [];
+            if (is_array($itemRows)) {
+                foreach ($itemRows as $it) {
+                    $subItems[] = [
+                        'id' => (string) $it['id_suborder_item'],
+                        'farmListingId' => (string) $it['id_listing'],
+                        'productId' => (string) $it['id_product'],
+                        'name' => (string) $it['product_name'],
+                        'quantity' => (int) $it['quantity'],
+                        'price' => round((float) $it['unit_price'], 2),
+                        'mrp' => round((float) $it['mrp'], 2),
+                        'lineTotal' => round((float) $it['line_total'], 2),
+                    ];
+                }
+            }
+
+            $deliveryHistory = [];
+            if (is_array($historyRows)) {
+                foreach ($historyRows as $h) {
+                    $deliveryHistory[] = [
+                        'status' => (string) $h['status'],
+                        'note' => (string) $h['note'],
+                        'actorRole' => (string) $h['actor_role'],
+                        'timestamp' => (string) $h['date_add'],
+                    ];
+                }
+            }
+
+            $trackingNote = '';
+            if (!empty($deliveryHistory)) {
+                $latest = $deliveryHistory[count($deliveryHistory) - 1];
+                $trackingNote = (string) ($latest['note'] ?? '');
+            } elseif (!empty($row['tracking_json'])) {
+                $decodedTracking = json_decode((string) $row['tracking_json'], true);
+                if (is_array($decodedTracking) && !empty($decodedTracking)) {
+                    $lastEntry = $decodedTracking[count($decodedTracking) - 1];
+                    if (is_array($lastEntry)) {
+                        $trackingNote = (string) ($lastEntry['note'] ?? '');
+                    }
+                }
+            }
+
+            $farmName = (string) ($row['farm_name'] ?? '');
+            if ($farmName === '') {
+                $farmName = (string) ($row['suborder_farm_name'] ?? 'Agro Partner Farm');
+            }
+
+            $payload[] = [
+                'id' => (string) $subId,
+                'reference' => $baseRef . '-S' . $seq,
+                'vendorId' => (string) $row['id_vendor'],
+                'vendorName' => (string) ($row['vendor_name'] ?? 'Agro Partner'),
+                'farmId' => (string) $row['id_farm'],
+                'farmName' => $farmName,
+                'farmSlug' => (string) ($row['farm_slug'] ?? ''),
+                'farmLocation' => (string) ($row['farm_location'] ?? ''),
+                'status' => (string) $row['status'],
+                'deliveryStatus' => (string) ($row['delivery_status'] ?? $row['status']),
+                'deliveryPartnerName' => (string) ($row['delivery_partner_name'] ?? ''),
+                'deliveryPartnerPhone' => (string) ($row['delivery_partner_phone'] ?? ''),
+                'subtotal' => round((float) $row['subtotal'], 2),
+                'discount' => round((float) $row['discount'], 2),
+                'total' => round((float) $row['total'], 2),
+                'trackingNote' => $trackingNote,
+                'items' => $subItems,
+                'deliveryHistory' => $deliveryHistory,
+                'updatedAt' => (string) $row['date_upd'],
+            ];
+            $seq++;
+        }
+
+        return $payload;
+    }
+
+    private function orderDeliveryAssignmentPayload($orderId)
+    {
+        $orderId = (int) $orderId;
+        if ($orderId < 1) {
+            return null;
+        }
+        $row = Db::getInstance()->getRow(
+            'SELECT od.`id_order_delivery`, od.`id_order`, od.`id_delivery_partner`,
+                    od.`delivery_pincode`, od.`assignment_mode`, od.`status`,
+                    od.`date_assigned`, od.`date_upd`,
+                    dp.`full_name` AS `partner_name`, dp.`phone` AS `partner_phone`,
+                    dp.`vehicle_type` AS `partner_vehicle`
+             FROM `' . _DB_PREFIX_ . 'mithranagro_order_delivery` od
+             LEFT JOIN `' . _DB_PREFIX_ . 'mithranagro_delivery_partner` dp ON dp.`id_delivery_partner` = od.`id_delivery_partner`
+             WHERE od.`id_order` = ' . $orderId
+        );
+        if (!is_array($row)) {
+            return null;
+        }
+
+        return [
+            'id' => (string) $row['id_order_delivery'],
+            'orderId' => (string) $row['id_order'],
+            'deliveryPartnerId' => (int) $row['id_delivery_partner'] > 0 ? (string) (int) $row['id_delivery_partner'] : null,
+            'deliveryPartnerName' => (string) ($row['partner_name'] ?? ''),
+            'deliveryPartnerPhone' => (string) ($row['partner_phone'] ?? ''),
+            'deliveryPartnerVehicle' => (string) ($row['partner_vehicle'] ?? ''),
+            'deliveryPincode' => (string) $row['delivery_pincode'],
+            'assignmentMode' => (string) $row['assignment_mode'],
+            'status' => (string) $row['status'],
+            'assignedAt' => $row['date_assigned'] ? (string) $row['date_assigned'] : null,
+            'updatedAt' => (string) $row['date_upd'],
+        ];
+    }
+
+    private function orderDeliveryBatchesPayload($orderId)
+    {
+        $orderId = (int) $orderId;
+        if ($orderId < 1) {
+            return [];
+        }
+        $db = Db::getInstance();
+        $batches = $db->executeS(
+            'SELECT `id_batch`, `id_order`, `id_order_delivery`, `batch_code`, `category`,
+                    `origin_type`, `status`, `sla_deadline_at`, `delivered_at`, `proof_note`,
+                    `date_add`, `date_upd`
+             FROM `' . _DB_PREFIX_ . 'mithranagro_delivery_batch`
+             WHERE `id_order` = ' . $orderId . '
+             ORDER BY `id_batch` ASC'
+        );
+        if (!is_array($batches) || empty($batches)) {
+            return [];
+        }
+
+        $out = [];
+        foreach ($batches as $b) {
+            $batchId = (int) $b['id_batch'];
+            $items = $db->executeS(
+                'SELECT `id_batch_item`, `id_suborder`, `id_suborder_item`, `id_product`,
+                        `id_vendor`, `id_farm`, `quantity`, `collection_status`,
+                        `seller_handover_at`, `collected_at`
+                 FROM `' . _DB_PREFIX_ . 'mithranagro_batch_item`
+                 WHERE `id_batch` = ' . $batchId . '
+                 ORDER BY `id_batch_item` ASC'
+            );
+            $wh = null;
+            if ((string) $b['category'] === 'warehouse') {
+                $whRow = $db->getRow(
+                    'SELECT `id_dispatch`, `origin_hub`, `is_local_coimbatore`, `destination_pincode`,
+                            `destination_area`, `status`, `transport_carrier`, `transport_reference`,
+                            `dispatched_at`, `arrived_at`, `handed_over_at`, `notes`
+                     FROM `' . _DB_PREFIX_ . 'mithranagro_warehouse_dispatch`
+                     WHERE `id_batch` = ' . $batchId
+                );
+                if (is_array($whRow)) {
+                    $wh = [
+                        'id' => (string) $whRow['id_dispatch'],
+                        'originHub' => (string) $whRow['origin_hub'],
+                        'isLocalCoimbatore' => (int) $whRow['is_local_coimbatore'] === 1,
+                        'destinationPincode' => (string) $whRow['destination_pincode'],
+                        'destinationArea' => (string) $whRow['destination_area'],
+                        'status' => (string) $whRow['status'],
+                        'transportCarrier' => (string) $whRow['transport_carrier'],
+                        'transportReference' => (string) $whRow['transport_reference'],
+                        'dispatchedAt' => $whRow['dispatched_at'] ? (string) $whRow['dispatched_at'] : null,
+                        'arrivedAt' => $whRow['arrived_at'] ? (string) $whRow['arrived_at'] : null,
+                        'handedOverAt' => $whRow['handed_over_at'] ? (string) $whRow['handed_over_at'] : null,
+                        'notes' => (string) $whRow['notes'],
+                    ];
+                }
+            }
+
+            $out[] = [
+                'id' => (string) $batchId,
+                'batchCode' => (string) $b['batch_code'],
+                'category' => (string) $b['category'],
+                'originType' => (string) $b['origin_type'],
+                'status' => (string) $b['status'],
+                'slaDeadlineAt' => $b['sla_deadline_at'] ? (string) $b['sla_deadline_at'] : null,
+                'deliveredAt' => $b['delivered_at'] ? (string) $b['delivered_at'] : null,
+                'proofNote' => (string) $b['proof_note'],
+                'itemCount' => is_array($items) ? count($items) : 0,
+                'warehouseDispatch' => $wh,
+                'updatedAt' => (string) $b['date_upd'],
+            ];
+        }
+
+        return $out;
     }
 
     private function syncOrderStatusNotification($order, $customer, $status)
@@ -2055,5 +2726,379 @@ class HeadlessCustomerApi
             return (int) $value;
         }
         return null;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /*  Multi-Vendor Marketplace & Server-Side Coupon Engine (v1.4.0)      */
+    /* ------------------------------------------------------------------ */
+
+    private function evaluateCouponServerSide($rawCode, $eligibleSubtotal)
+    {
+        $code = strtoupper(trim((string) $rawCode));
+        if ($code === '' || !preg_match('/^[A-Z0-9_-]{3,64}$/', $code)) {
+            return ['ok' => false, 'message' => 'Invalid coupon code.', 'discount' => 0.0];
+        }
+
+        $row = Db::getInstance()->getRow(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'mithranagro_coupon`
+             WHERE `code` = \'' . pSQL($code) . '\' AND `active` = 1'
+        );
+
+        if (!is_array($row)) {
+            // Built-in FRSH20 / FRESH20 / GREEN50 / ZEROWASTE fallback if table not seeded yet.
+            $defaults = [
+                'FRSH20' => ['code' => 'FRSH20', 'description' => '20% off on orders above ₹399', 'type' => 'percent', 'value' => 20.0, 'min_order' => 399.0, 'max_discount' => 500.0],
+                'FRESH20' => ['code' => 'FRSH20', 'description' => '20% off on orders above ₹399', 'type' => 'percent', 'value' => 20.0, 'min_order' => 399.0, 'max_discount' => 500.0],
+                'GREEN50' => ['code' => 'GREEN50', 'description' => 'Flat ₹50 off on orders above ₹499', 'type' => 'flat', 'value' => 50.0, 'min_order' => 499.0, 'max_discount' => null],
+                'ZEROWASTE' => ['code' => 'ZEROWASTE', 'description' => 'Free delivery on any order', 'type' => 'free-delivery', 'value' => 0.0, 'min_order' => 0.0, 'max_discount' => null],
+            ];
+            if (!isset($defaults[$code])) {
+                return ['ok' => false, 'message' => 'Invalid or inactive coupon code.', 'discount' => 0.0];
+            }
+            $row = $defaults[$code];
+        }
+
+        $now = time();
+        if (!empty($row['starts_at']) && strtotime((string) $row['starts_at']) > $now) {
+            return ['ok' => false, 'message' => 'Coupon is not active yet.', 'discount' => 0.0];
+        }
+        if (!empty($row['expires_at']) && strtotime((string) $row['expires_at']) < $now) {
+            return ['ok' => false, 'message' => 'Coupon has expired.', 'discount' => 0.0];
+        }
+
+        $minOrder = (float) ($row['min_order'] ?? 0);
+        if ($eligibleSubtotal < $minOrder) {
+            return [
+                'ok' => false,
+                'message' => 'Minimum order of ₹' . (int) ceil($minOrder) . ' required.',
+                'discount' => 0.0,
+            ];
+        }
+
+        $type = (string) ($row['type'] ?? 'percent');
+        $value = (float) ($row['value'] ?? 0);
+        $maxDiscount = isset($row['max_discount']) && $row['max_discount'] !== null ? (float) $row['max_discount'] : null;
+        $discount = 0.0;
+
+        if ($type === 'percent') {
+            $discount = round(($eligibleSubtotal * $value) / 100.0, 2);
+            if ($maxDiscount !== null) {
+                $discount = min($discount, $maxDiscount);
+            }
+            $discount = min($discount, $eligibleSubtotal);
+        } elseif ($type === 'flat') {
+            $discount = min($value, $eligibleSubtotal);
+        }
+
+        return [
+            'ok' => true,
+            'message' => $discount > 0
+                ? $row['code'] . ' applied — you save ₹' . round($discount, 2)
+                : $row['code'] . ' applied',
+            'discount' => round($discount, 2),
+            'coupon' => [
+                'code' => (string) $row['code'],
+                'description' => (string) ($row['description'] ?? ''),
+                'type' => $type,
+                'value' => $value,
+                'discount' => round($discount, 2),
+            ],
+        ];
+    }
+
+    private function validateCouponEndpoint(array $body)
+    {
+        $code = (string) ($body['code'] ?? '');
+        $items = is_array($body['items'] ?? null) ? $body['items'] : [];
+        $subtotal = 0.0;
+        foreach ($items as $item) {
+            if (!is_array($item)) {
+                continue;
+            }
+            $qty = max(0, (int) ($item['quantity'] ?? 0));
+            $unit = max(0.0, (float) ($item['unitPrice'] ?? 0));
+            $subtotal += $qty * $unit;
+        }
+
+        return $this->evaluateCouponServerSide($code, $subtotal);
+    }
+
+    private function listMarketplaceListings(array $body)
+    {
+        $where = [
+            "l.`approval_status` = 'approved'",
+            'l.`active` = 1',
+            'f.`active` = 1',
+            "l.`fulfillment_category` IN ('fresh_produce', 'warehouse')",
+        ];
+        if (!empty($body['productId']) && preg_match('/^\d+$/', (string) $body['productId'])) {
+            $where[] = 'l.`id_product` = ' . (int) $body['productId'];
+        }
+        if (!empty($body['farmId']) && preg_match('/^\d+$/', (string) $body['farmId'])) {
+            $where[] = 'l.`id_farm` = ' . (int) $body['farmId'];
+        }
+
+        $rows = Db::getInstance()->executeS(
+            'SELECT l.*, f.`slug` AS farm_slug, f.`name` AS farm_name, f.`location` AS farm_location,
+                    f.`cover_url` AS farm_image, f.`is_verified` AS is_verified_farm
+             FROM `' . _DB_PREFIX_ . 'mithranagro_farm_listing` l
+             INNER JOIN `' . _DB_PREFIX_ . 'mithranagro_farm` f ON f.`id_farm` = l.`id_farm`
+             WHERE ' . implode(' AND ', $where) . '
+             ORDER BY l.`selling_price` ASC'
+        );
+
+        $listings = [];
+        if (is_array($rows)) {
+            foreach ($rows as $row) {
+                $listings[] = [
+                    'id' => (string) (int) $row['id_listing'],
+                    'productId' => (string) (int) $row['id_product'],
+                    'vendorId' => (string) (int) $row['id_vendor'],
+                    'farmId' => (string) (int) $row['id_farm'],
+                    'farmSlug' => (string) $row['farm_slug'],
+                    'farmName' => (string) $row['farm_name'],
+                    'farmLocation' => (string) $row['farm_location'],
+                    'farmImage' => (string) $row['farm_image'],
+                    'isVerifiedFarm' => (bool) (int) $row['is_verified_farm'],
+                    'sellerRating' => 4.8,
+                    'sellingPrice' => round((float) $row['selling_price'], 2),
+                    'mrp' => round((float) $row['mrp'], 2),
+                    'approvedDiscountPercent' => round((float) $row['approved_discount_percent'], 2),
+                    'stockQuantity' => (int) $row['stock_quantity'],
+                    'minOrderQuantity' => max(1, (int) $row['min_order_qty']),
+                    'productCondition' => (string) $row['product_condition'],
+                    'deliveryEstimate' => (string) $row['delivery_estimate'],
+                    'deliveryAvailable' => (bool) (int) $row['delivery_available'],
+                    'approvalStatus' => (string) $row['approval_status'],
+                    'active' => (bool) (int) $row['active'],
+                    'updatedAt' => (string) $row['date_upd'],
+                ];
+            }
+        }
+
+        return ['success' => true, 'listings' => $listings];
+    }
+
+    private function authenticatedVendor($customer)
+    {
+        $vendor = Db::getInstance()->getRow(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'mithranagro_vendor`
+             WHERE `id_customer` = ' . (int) $customer->id . ' AND `status` = \'approved\''
+        );
+        if (!is_array($vendor)) {
+            throw new MithranAgroApiException('forbidden', 403);
+        }
+
+        return $vendor;
+    }
+
+    private function listVendorListings()
+    {
+        $customer = $this->authenticatedCustomer();
+        $vendor = $this->authenticatedVendor($customer);
+        $rows = Db::getInstance()->executeS(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'mithranagro_farm_listing`
+             WHERE `id_vendor` = ' . (int) $vendor['id_vendor'] . '
+             ORDER BY `date_upd` DESC'
+        );
+
+        return ['success' => true, 'listings' => is_array($rows) ? $rows : []];
+    }
+
+    private function saveVendorListing(array $body)
+    {
+        $customer = $this->authenticatedCustomer();
+        $vendor = $this->authenticatedVendor($customer);
+        $productId = $this->positiveId($body['productId'] ?? null);
+        $farmId = $this->positiveId($body['farmId'] ?? null);
+        $proposedPrice = (float) ($body['sellingPrice'] ?? 0);
+        $mrp = max($proposedPrice, (float) ($body['mrp'] ?? $proposedPrice));
+        $stockQty = max(0, (int) ($body['stockQuantity'] ?? 0));
+
+        if ($productId === null || $farmId === null || $proposedPrice <= 0) {
+            throw new MithranAgroApiException('invalid_input', 400);
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $existing = Db::getInstance()->getRow(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'mithranagro_farm_listing`
+             WHERE `id_product` = ' . (int) $productId . ' AND `id_farm` = ' . (int) $farmId
+        );
+
+        if (is_array($existing)) {
+            if ((int) $existing['id_vendor'] !== (int) $vendor['id_vendor']) {
+                throw new MithranAgroApiException('forbidden', 403);
+            }
+            // Pending price change never alters active selling_price until super-admin approves.
+            Db::getInstance()->update(
+                'mithranagro_farm_listing',
+                [
+                    'pending_price' => $proposedPrice,
+                    'mrp' => $mrp,
+                    'stock_quantity' => $stockQty,
+                    'date_upd' => pSQL($now),
+                ],
+                '`id_listing` = ' . (int) $existing['id_listing']
+            );
+
+            return ['success' => true, 'status' => 'pending_price_approval', 'listingId' => (string) (int) $existing['id_listing']];
+        }
+
+        // Vendors cannot self-approve: every new listing starts as pending, active = 0.
+        Db::getInstance()->insert('mithranagro_farm_listing', [
+            'id_product' => (int) $productId,
+            'id_vendor' => (int) $vendor['id_vendor'],
+            'id_farm' => (int) $farmId,
+            'selling_price' => $proposedPrice,
+            'mrp' => $mrp,
+            'stock_quantity' => $stockQty,
+            'min_order_qty' => max(1, (int) ($body['minOrderQuantity'] ?? 1)),
+            'approval_status' => 'pending',
+            'active' => 0,
+            'date_add' => pSQL($now),
+            'date_upd' => pSQL($now),
+        ]);
+
+        return ['success' => true, 'status' => 'pending', 'listingId' => (string) (int) Db::getInstance()->Insert_ID()];
+    }
+
+    private function listVendorSubOrders()
+    {
+        $customer = $this->authenticatedCustomer();
+        $vendor = $this->authenticatedVendor($customer);
+        $rows = Db::getInstance()->executeS(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'mithranagro_suborder`
+             WHERE `id_vendor` = ' . (int) $vendor['id_vendor'] . '
+             ORDER BY `date_add` DESC'
+        );
+
+        return ['success' => true, 'subOrders' => is_array($rows) ? $rows : []];
+    }
+
+    private function updateVendorSubOrderStatus(array $body)
+    {
+        $customer = $this->authenticatedCustomer();
+        $vendor = $this->authenticatedVendor($customer);
+        $subOrderId = $this->positiveId($body['subOrderId'] ?? null);
+        $status = (string) ($body['status'] ?? '');
+        $allowed = ['confirmed', 'packed', 'out-for-delivery', 'delivered', 'cancelled'];
+        if ($subOrderId === null || !in_array($status, $allowed, true)) {
+            throw new MithranAgroApiException('invalid_input', 400);
+        }
+
+        $row = Db::getInstance()->getRow(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'mithranagro_suborder`
+             WHERE `id_suborder` = ' . (int) $subOrderId
+        );
+        if (!is_array($row) || (int) $row['id_vendor'] !== (int) $vendor['id_vendor']) {
+            throw new MithranAgroApiException('forbidden', 403);
+        }
+
+        Db::getInstance()->update(
+            'mithranagro_suborder',
+            ['status' => pSQL($status), 'date_upd' => pSQL(date('Y-m-d H:i:s'))],
+            '`id_suborder` = ' . (int) $subOrderId
+        );
+
+        return ['success' => true, 'subOrderId' => (string) $subOrderId, 'status' => $status];
+    }
+
+    private function assertSuperAdmin()
+    {
+        $adminHeader = (string) ($_SERVER['HTTP_X_MITHRAN_ADMIN_KEY'] ?? '');
+        $configuredHash = (string) Configuration::get('MITHRAN_SUPER_ADMIN_KEY_HASH');
+        if ($configuredHash === '' || strlen($adminHeader) < 32 || !hash_equals($configuredHash, hash('sha256', $adminHeader))) {
+            throw new MithranAgroApiException('forbidden', 403);
+        }
+    }
+
+    private function listAdminApprovals()
+    {
+        $this->assertSuperAdmin();
+        $listings = Db::getInstance()->executeS(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'mithranagro_farm_listing`
+             WHERE `approval_status` = \'pending\' OR `pending_price` IS NOT NULL
+             ORDER BY `date_upd` DESC'
+        );
+
+        return ['success' => true, 'pendingListings' => is_array($listings) ? $listings : []];
+    }
+
+    private function decideAdminApproval(array $body)
+    {
+        $this->assertSuperAdmin();
+        $entityType = (string) ($body['entityType'] ?? '');
+        $entityId = $this->positiveId($body['entityId'] ?? null);
+        $action = (string) ($body['action'] ?? '');
+        $reason = trim((string) ($body['reason'] ?? ''));
+
+        if ($entityType !== 'listing' || $entityId === null || !in_array($action, ['approve', 'reject', 'suspend'], true)) {
+            throw new MithranAgroApiException('invalid_input', 400);
+        }
+        if ($action === 'reject' && strlen($reason) < 3) {
+            throw new MithranAgroApiException('invalid_input', 400);
+        }
+
+        $row = Db::getInstance()->getRow(
+            'SELECT * FROM `' . _DB_PREFIX_ . 'mithranagro_farm_listing` WHERE `id_listing` = ' . (int) $entityId
+        );
+        if (!is_array($row)) {
+            throw new MithranAgroApiException('not_found', 404);
+        }
+
+        $now = date('Y-m-d H:i:s');
+        $prevStatus = (string) $row['approval_status'];
+        if ($action === 'approve') {
+            $nextStatus = 'approved';
+            $update = [
+                'approval_status' => 'approved',
+                'active' => 1,
+                'rejection_reason' => '',
+                'pending_price' => null,
+                'date_upd' => pSQL($now),
+            ];
+            if ($row['pending_price'] !== null) {
+                $update['selling_price'] = (float) $row['pending_price'];
+            }
+            Db::getInstance()->update('mithranagro_farm_listing', $update, '`id_listing` = ' . (int) $entityId);
+        } elseif ($action === 'reject') {
+            $nextStatus = 'rejected';
+            Db::getInstance()->update(
+                'mithranagro_farm_listing',
+                [
+                    'approval_status' => ((int) $row['active'] === 1) ? pSQL($prevStatus) : 'rejected',
+                    'rejection_reason' => pSQL($reason),
+                    'pending_price' => null,
+                    'date_upd' => pSQL($now),
+                ],
+                '`id_listing` = ' . (int) $entityId
+            );
+        } else {
+            $nextStatus = 'suspended';
+            Db::getInstance()->update(
+                'mithranagro_farm_listing',
+                [
+                    'approval_status' => 'suspended',
+                    'active' => 0,
+                    'rejection_reason' => pSQL($reason !== '' ? $reason : 'Suspended by administrator.'),
+                    'date_upd' => pSQL($now),
+                ],
+                '`id_listing` = ' . (int) $entityId
+            );
+        }
+
+        Db::getInstance()->insert('mithranagro_approval_audit', [
+            'entity_type' => pSQL($entityType),
+            'entity_id' => (int) $entityId,
+            'actor_id' => 0,
+            'actor_role' => 'super_admin',
+            'action' => pSQL($action),
+            'previous_status' => pSQL($prevStatus),
+            'next_status' => pSQL($nextStatus),
+            'reason' => pSQL($reason),
+            'date_add' => pSQL($now),
+        ]);
+
+        return ['success' => true, 'entityId' => (string) $entityId, 'status' => $nextStatus];
     }
 }

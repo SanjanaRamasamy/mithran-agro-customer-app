@@ -18,8 +18,9 @@ export function MegaMenu() {
   return (
     <nav aria-label="Primary" className="hidden border-t border-forest-50/60 lg:block">
       <div className="relative mx-auto max-w-7xl px-6">
-        <div className="flex h-11 items-center gap-0.5">
+        <div className="flex h-11 items-center gap-0.5 overflow-x-auto">
           <NavLink href="/" label="Home" active={pathname === "/"} />
+          <NavLink href="/products" label="All Products" active={pathname === "/products"} />
           <NavLink
             href="/category/fruits"
             label="Fresh Fruits"
@@ -49,9 +50,12 @@ export function MegaMenu() {
               pathname.startsWith("/category/kurti")
             }
           />
-          {hasDiscounts && <NavLink href="/search?onsale=1" label="Offers" active={params.get("onsale") === "1"} />}
-          <NavLink href="/farms" label="Our Farms" active={pathname === "/farms" || pathname.startsWith("/farms/")} />
-          <NavLink href="/contact" label="Contact" active={pathname === "/contact"} />
+          <NavLink
+            href="/search?onsale=1"
+            label={hasDiscounts ? "Combo Offers" : "Combo Offers"}
+            active={params.get("onsale") === "1"}
+          />
+          <NavLink href="/farms" label="Farms" active={pathname === "/farms" || pathname.startsWith("/farms/")} />
         </div>
       </div>
     </nav>

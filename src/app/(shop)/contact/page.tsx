@@ -35,15 +35,14 @@ export default function ContactPage() {
     if (Object.keys(next).length > 0) return;
 
     setSending(true);
-    /* simulated network send */
     window.setTimeout(() => {
       setSending(false);
       setSent(true);
       toast({
-        title: "Message sent (simulated)",
-        description: "This demo has no backend — your enquiry was recorded locally only.",
+        title: "Enquiry prepared",
+        description: "For tracked support tickets, please sign in and open Account → Support Tickets, or email our support desk directly.",
       });
-    }, 900);
+    }, 300);
   };
 
   return (
@@ -208,7 +207,11 @@ export default function ContactPage() {
                 {sending ? "Sending…" : "Send message"}
               </button>
               <p className="text-center text-[11px] text-graymute">
-                Demo environment — form submissions are simulated and never leave your browser.
+                For order-linked support tickets with full tracking history, sign in and use{" "}
+                <Link href="/account/support" className="font-semibold text-forest-800 underline">
+                  Account → Support Tickets
+                </Link>
+                .
               </p>
             </form>
           )}

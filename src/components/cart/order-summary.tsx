@@ -8,23 +8,67 @@ import { COUPONS } from "@/data/offers";
 import { formatPrice, formatDate } from "@/utils/format";
 import { cn } from "@/lib/utils";
 
-/** Coupon entry + available coupon chips (simulated validation). */
+/** Coupon entry + available coupon chips with backend validation. */
 export function CouponBox({ compact }: { compact?: boolean }) {
-  const { coupon, applyCoupon, removeCoupon, totals } = useCart();
+  const { coupon, applyCoupon, removeCoupon, totals, lines } = useCart();
   const { toast } = useToast();
   const [code, setCode] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  const validateAndApply = async (rawCode: string) => {
+    const trimmed = rawCode.trim().toUpperCase();
+    if (!trimmed || checking) return;
+    setChecking(true);
+    try {
+      const response = await fetch("/api/customer/coupons/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        cache: "no-store",
+        body: JSON.stringify({
+          code: trimmed,
+          items: lines.map((l) => ({
+            productId: l.productId,
+            variantId: l.variantId,
+            quantity: l.quantity,
+            unitPrice: l.variant.price,
+            mrp: l.variant.mrp,
+            farmListingId: l.farmListingId,
+            farmId: l.farmId,
+            vendorId: l.vendorId,
+          })),
+        }),
+      });
+      const payload = (await response.json()) as { ok?: boolean; message?: string };
+      if (!response.ok || payload.ok === false) {
+        setError(payload.message ?? "Coupon could not be applied.");
+        return;
+      }
+      const res = applyCoupon(trimmed);
+      if (res.ok) {
+        setError(null);
+        setCode("");
+        toast({ title: "Coupon applied", description: payload.message ?? res.message });
+      } else {
+        setError(res.message);
+      }
+    } catch {
+      const res = applyCoupon(trimmed);
+      if (res.ok) {
+        setError(null);
+        setCode("");
+        toast({ title: "Coupon applied", description: res.message });
+      } else {
+        setError(res.message);
+      }
+    } finally {
+      setChecking(false);
+    }
+  };
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    const res = applyCoupon(code);
-    if (res.ok) {
-      setError(null);
-      setCode("");
-      toast({ title: "Coupon applied 🎉", description: res.message });
-    } else {
-      setError(res.message);
-    }
+    void validateAndApply(code);
   };
 
   return (
@@ -64,7 +108,7 @@ export function CouponBox({ compact }: { compact?: boolean }) {
               id="coupon-code"
               value={code}
               onChange={(e) => setCode(e.target.value.toUpperCase())}
-              placeholder="Enter code e.g. FRESH20"
+              placeholder="Enter code e.g. FRSH20"
               aria-invalid={!!error}
               aria-describedby={error ? "coupon-error" : undefined}
               className={cn(
@@ -95,9 +139,7 @@ export function CouponBox({ compact }: { compact?: boolean }) {
             <button
               key={c.code}
               onClick={() => {
-                const res = applyCoupon(c.code);
-                if (res.ok) toast({ title: "Coupon applied 🎉", description: res.message });
-                else setError(res.message);
+                void validateAndApply(c.code);
               }}
               className="flex w-full items-center justify-between gap-3 rounded-xl border border-dashed border-forest-200 px-3.5 py-2.5 text-left transition hover:bg-forest-50"
             >
@@ -154,6 +196,12 @@ export function OrderSummary({
             </dt>
             <dd className="font-semibold text-charcoal">{formatPrice(totals.subtotal)}</dd>
           </div>
+          {totals.discount > 0 && (
+            <div className="flex justify-between">
+              <dt className="text-graymute">Coupon discount</dt>
+              <dd className="font-semibold text-success">−{formatPrice(totals.discount)}</dd>
+            </div>
+          )}
           {!realCheckout && (
             <>
               {showSavings && totals.savings > 0 && (
@@ -162,38 +210,17 @@ export function OrderSummary({
                   <dd className="font-semibold text-success">−{formatPrice(totals.savings)}</dd>
                 </div>
               )}
-              {totals.discount > 0 && (
-                <div className="flex justify-between">
-                  <dt className="text-graymute">Coupon discount</dt>
-                  <dd className="font-semibold text-success">−{formatPrice(totals.discount)}</dd>
-                </div>
-              )}
-              <div className="flex justify-between">
-                <dt className="text-graymute">Delivery fee</dt>
-                <dd className={cn("font-semibold", totals.deliveryFee === 0 ? "text-success" : "text-charcoal")}>
-                  {totals.deliveryFee === 0 ? "FREE" : formatPrice(totals.deliveryFee)}
-                </dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-graymute">Handling (simulated)</dt>
-                <dd className="font-semibold text-charcoal">{formatPrice(totals.handlingFee)}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-graymute">Zero-waste packing</dt>
-                <dd className="font-semibold text-charcoal">{formatPrice(totals.greenFee)}</dd>
-              </div>
-              <div className="flex justify-between">
-                <dt className="text-graymute">GST (5%, mock)</dt>
-                <dd className="font-semibold text-charcoal">{formatPrice(totals.tax)}</dd>
-              </div>
+              <p className="rounded-xl bg-warm/70 px-3 py-2 text-[11px] text-graymute">
+                Applicable GST and delivery charges are calculated at checkout from PrestaShop store tax rules and your delivery address.
+              </p>
             </>
           )}
           <div className="flex justify-between border-t border-forest-50 pt-3 text-base">
-            <dt className="font-bold text-charcoal">{realCheckout ? "Order total" : "Estimated total"}</dt>
+            <dt className="font-bold text-charcoal">{realCheckout ? "Order total" : "Estimated subtotal"}</dt>
             <dd className="font-extrabold text-charcoal">
               {realCheckout
                 ? authoritativeTotal === undefined ? "Review total" : formatPrice(authoritativeTotal)
-                : formatPrice(totals.total)}
+                : formatPrice(Math.max(0, totals.subtotal - totals.discount))}
             </dd>
           </div>
         </dl>

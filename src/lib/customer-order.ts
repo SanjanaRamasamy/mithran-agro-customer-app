@@ -1,4 +1,15 @@
-import type { Address, CartTotals, Order, OrderItem, OrderStatus, TrackingEvent } from "@/types";
+import type {
+  Address,
+  CartTotals,
+  Order,
+  OrderDeliveryAssignment,
+  OrderDeliveryBatch,
+  OrderItem,
+  OrderStatus,
+  OrderSubOrder,
+  OrderWarehouseDispatch,
+  TrackingEvent,
+} from "@/types";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -39,10 +50,15 @@ export function normalizeTrackingStatus(title: string, fallback: OrderStatus): O
   if (/\bdelivered\b/.test(name)) {
     return "delivered";
   }
-  if (name.includes("ship") || name.includes("out for delivery")) {
+  if (
+    name.includes("ship") ||
+    name.includes("out for delivery") ||
+    name.includes("picked up") ||
+    name.includes("dispatch")
+  ) {
     return "out-for-delivery";
   }
-  if (name.includes("pack") || name.includes("prepar") || name.includes("process")) {
+  if (name.includes("pack") || name.includes("prepar") || name.includes("process") || name.includes("ready")) {
     return "packed";
   }
   if (name.includes("confirm") || name.includes("payment accepted")) {
@@ -132,6 +148,46 @@ function parseItem(value: unknown): OrderItem | null {
     price,
     mrp,
     lineTotal,
+    farmListingId: string(value.farmListingId) ?? undefined,
+    vendorId: string(value.vendorId) ?? undefined,
+    farmId: string(value.farmId) ?? undefined,
+    farmSlug: string(value.farmSlug) ?? undefined,
+    farmName: string(value.farmName) ?? undefined,
+  };
+}
+
+function parseSubOrder(value: unknown, parentOrderId: string): OrderSubOrder | null {
+  if (!isRecord(value)) return null;
+  const id = string(value.id);
+  const vendorId = string(value.vendorId) ?? "store";
+  const farmId = string(value.farmId) ?? "store";
+  const farmName = string(value.farmName) ?? "Agro";
+  const rawStatus = ORDER_STATUSES.includes(value.status as OrderStatus)
+    ? (value.status as OrderStatus)
+    : "placed";
+  if (!id || !Array.isArray(value.items)) return null;
+  const items = value.items.map(parseItem).filter((i): i is OrderItem => i !== null);
+  const tracking = Array.isArray(value.tracking)
+    ? value.tracking.map(parseTrackingEvent).filter((e): e is TrackingEvent => e !== null)
+    : [];
+  const status = normalizeOrderStatus(rawStatus, tracking);
+  const subtotal = finiteNumber(value.subtotal) ?? items.reduce((s, i) => s + i.lineTotal, 0);
+  const discount = finiteNumber(value.discount) ?? 0;
+  const total = finiteNumber(value.total) ?? Math.max(0, subtotal - discount);
+  return {
+    id,
+    parentOrderId: string(value.parentOrderId) ?? parentOrderId,
+    vendorId,
+    farmId,
+    farmSlug: string(value.farmSlug) ?? undefined,
+    farmName,
+    status,
+    items,
+    subtotal,
+    discount,
+    total,
+    tracking,
+    deliveryEstimate: string(value.deliveryEstimate) ?? undefined,
   };
 }
 
@@ -212,6 +268,19 @@ export function parseCustomerOrder(value: unknown): Order | null {
   const paymentStatus: "paid" | "pending" = value.paymentStatus === "paid" ? "paid" : "pending";
   const canonicalStatus = normalizeOrderStatus(status as OrderStatus, normalizedTracking, paymentStatus);
 
+  const subOrders = Array.isArray(value.subOrders)
+    ? value.subOrders
+        .map((sub) => parseSubOrder(sub, id))
+        .filter((sub): sub is OrderSubOrder => sub !== null)
+    : undefined;
+
+  const deliveryAssignment = parseDeliveryAssignment(value.deliveryAssignment);
+  const deliveryBatches = Array.isArray(value.deliveryBatches)
+    ? value.deliveryBatches
+        .map(parseDeliveryBatch)
+        .filter((batch): batch is OrderDeliveryBatch => batch !== null)
+    : undefined;
+
   return {
     id,
     reference: string(value.reference) ?? undefined,
@@ -232,6 +301,73 @@ export function parseCustomerOrder(value: unknown): Order | null {
     canCancel: value.canCancel,
     canReturn: value.canReturn,
     deliveryPartner: string(value.deliveryPartner) ?? undefined,
+    ...(deliveryAssignment ? { deliveryAssignment } : {}),
+    ...(deliveryBatches && deliveryBatches.length > 0 ? { deliveryBatches } : {}),
+    ...(subOrders && subOrders.length > 0 ? { subOrders } : {}),
+  };
+}
+
+function parseDeliveryAssignment(value: unknown): OrderDeliveryAssignment | null {
+  if (!isRecord(value)) return null;
+  const id = string(value.id);
+  const orderId = string(value.orderId);
+  const status = string(value.status);
+  if (!id || !orderId || !status) return null;
+  return {
+    id,
+    orderId,
+    deliveryPartnerId: string(value.deliveryPartnerId),
+    deliveryPartnerName: string(value.deliveryPartnerName) ?? "",
+    deliveryPartnerPhone: string(value.deliveryPartnerPhone) ?? "",
+    deliveryPartnerVehicle: string(value.deliveryPartnerVehicle) ?? "",
+    deliveryPincode: string(value.deliveryPincode) ?? "",
+    assignmentMode: string(value.assignmentMode) ?? "manual",
+    status,
+    assignedAt: string(value.assignedAt),
+    updatedAt: string(value.updatedAt) ?? "",
+  };
+}
+
+function parseWarehouseDispatch(value: unknown): OrderWarehouseDispatch | null {
+  if (!isRecord(value)) return null;
+  const id = string(value.id);
+  const status = string(value.status);
+  if (!id || !status) return null;
+  return {
+    id,
+    originHub: string(value.originHub) ?? "Coimbatore Central Warehouse",
+    isLocalCoimbatore: value.isLocalCoimbatore === true,
+    destinationPincode: string(value.destinationPincode) ?? "",
+    destinationArea: string(value.destinationArea) ?? "",
+    status,
+    transportCarrier: string(value.transportCarrier) ?? "",
+    transportReference: string(value.transportReference) ?? "",
+    dispatchedAt: string(value.dispatchedAt),
+    arrivedAt: string(value.arrivedAt),
+    handedOverAt: string(value.handedOverAt),
+    notes: string(value.notes) ?? "",
+  };
+}
+
+function parseDeliveryBatch(value: unknown): OrderDeliveryBatch | null {
+  if (!isRecord(value)) return null;
+  const id = string(value.id);
+  const batchCode = string(value.batchCode);
+  const category = string(value.category);
+  const status = string(value.status);
+  if (!id || !batchCode || !category || !status) return null;
+  return {
+    id,
+    batchCode,
+    category,
+    originType: string(value.originType) ?? "",
+    status,
+    slaDeadlineAt: string(value.slaDeadlineAt),
+    deliveredAt: string(value.deliveredAt),
+    proofNote: string(value.proofNote) ?? "",
+    itemCount: typeof value.itemCount === "number" && Number.isFinite(value.itemCount) ? value.itemCount : 0,
+    warehouseDispatch: parseWarehouseDispatch(value.warehouseDispatch),
+    updatedAt: string(value.updatedAt) ?? "",
   };
 }
 

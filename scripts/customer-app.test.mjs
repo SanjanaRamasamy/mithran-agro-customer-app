@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { formatDateTime, notificationTimeLabel } from "../src/utils/format.ts";
 import { safeReturnPath } from "../src/utils/safe-redirect.ts";
 import {
@@ -254,7 +255,7 @@ test("v1.2.1 repair independently adds either missing column and accepts existin
     customerModuleEntry,
     customerModuleRecoveryUpgrade,
   ]);
-  assert.match(module, /\$this->version = '1\.(2\.1|3\.0)';/);
+  assert.match(module, /\$this->version = '1\.(2\.1|3\.0|4\.0|5\.0|6\.0)';/);
   assert.match(migration, /function upgrade_module_1_2_1\(\$module\)/);
   assert.match(migration, /'password_fingerprint', 64, 'id_customer'/);
   assert.match(migration, /'claim_token', 32, 'request_hash'/);
@@ -886,7 +887,7 @@ test("PrestaShop module v1.3.0 includes farm directory and support:reply actions
   const apiPhp = readFileSync(new URL("../prestashop-module/mithranagroapp/classes/HeadlessCustomerApi.php", import.meta.url), "utf8");
   const mainPhp = readFileSync(new URL("../prestashop-module/mithranagroapp/mithranagroapp.php", import.meta.url), "utf8");
   const upgrade130 = readFileSync(new URL("../prestashop-module/mithranagroapp/upgrade/upgrade-1.3.0.php", import.meta.url), "utf8");
-  assert.match(mainPhp, /\$this->version\s*=\s*'1\.3\.0'/);
+  assert.match(mainPhp, /\$this->version\s*=\s*'1\.[3456]\.0'/);
   assert.match(mainPhp, /mithranagro_farm/);
   assert.match(mainPhp, /mithranagro_farm_product/);
   assert.match(upgrade130, /upgrade_module_1_3_0/);
@@ -1171,4 +1172,683 @@ test("customer-facing pages use Agro branding and glassmorphic login & wishlist 
   const modalSrc = readFileSync(new URL("../src/contexts/AuthPromptContext.tsx", import.meta.url), "utf8");
   assert.match(modalSrc, /Save your favourites/);
   assert.match(modalSrc, /backdrop-blur/);
+});
+
+test("multi-vendor marketplace (TESTS 1-9, 15-17): farms, listings, approvals, pending prices, sub-orders, and vendor isolation", async () => {
+  const {
+    parseFarmListings,
+    getPublishableListingsForProduct,
+    getActiveListingPrice,
+    canVendorAccessEntity,
+    applyListingApprovalDecision,
+    splitOrderIntoSubOrders,
+    deriveParentOrderStatus,
+    filterSubOrdersForVendor,
+  } = await import("../src/lib/marketplace.ts");
+
+  const listings = parseFarmListings([
+    {
+      id: "lst-1",
+      productId: "mango-1",
+      vendorId: "v-1",
+      farmId: "farm-a",
+      farmSlug: "green-valley",
+      farmName: "Green Valley Farm",
+      farmLocation: "Ratnagiri, MH",
+      isVerifiedFarm: true,
+      sellerRating: 4.8,
+      sellingPrice: 250,
+      mrp: 300,
+      stockQuantity: 40,
+      minOrderQuantity: 1,
+      approvalStatus: "approved",
+      active: true,
+    },
+    {
+      id: "lst-2",
+      productId: "mango-1",
+      vendorId: "v-1",
+      farmId: "farm-b",
+      farmSlug: "organic-roots",
+      farmName: "Organic Roots Farm",
+      farmLocation: "Devgad, MH",
+      isVerifiedFarm: true,
+      sellerRating: 4.9,
+      sellingPrice: 280,
+      mrp: 320,
+      stockQuantity: 15,
+      minOrderQuantity: 1,
+      approvalStatus: "approved",
+      active: true,
+      pendingPrice: 310,
+    },
+    {
+      id: "lst-3",
+      productId: "mango-1",
+      vendorId: "v-2",
+      farmId: "farm-c",
+      farmSlug: "sunshine-farm",
+      farmName: "Sunshine Farm",
+      farmLocation: "Kolar, KA",
+      isVerifiedFarm: false,
+      sellerRating: 4.5,
+      sellingPrice: 230,
+      mrp: 260,
+      stockQuantity: 25,
+      minOrderQuantity: 1,
+      approvalStatus: "approved",
+      active: true,
+    },
+    {
+      id: "lst-4",
+      productId: "mango-1",
+      vendorId: "v-2",
+      farmId: "farm-d",
+      farmSlug: "pending-farm",
+      farmName: "Pending Farm",
+      farmLocation: "Salem, TN",
+      sellingPrice: 210,
+      mrp: 240,
+      stockQuantity: 10,
+      minOrderQuantity: 1,
+      approvalStatus: "pending",
+      active: false,
+    },
+  ]);
+
+  // TEST 1 & TEST 2: Three approved farms sell the same product at independent prices; pending farm is excluded.
+  const publishable = getPublishableListingsForProduct(listings, "mango-1");
+  assert.equal(publishable.length, 3);
+  assert.deepEqual(
+    publishable.map((l) => [l.farmName, l.sellingPrice, l.stockQuantity]),
+    [
+      ["Sunshine Farm", 230, 25],
+      ["Green Valley Farm", 250, 40],
+      ["Organic Roots Farm", 280, 15],
+    ],
+  );
+
+  // TEST 3: One vendor (v-1) manages multiple farms (farm-a and farm-b).
+  const v1Farms = new Set(listings.filter((l) => l.vendorId === "v-1").map((l) => l.farmId));
+  assert.equal(v1Farms.size, 2);
+
+  // TEST 4: Vendor cannot self-approve a pending listing; super admin can approve or reject with reason.
+  const pendingListing = listings.find((l) => l.id === "lst-4");
+  assert.ok(pendingListing);
+  const vendorAttempt = applyListingApprovalDecision(pendingListing, {
+    actorId: "v-2",
+    actorRole: "vendor",
+    action: "approve",
+  });
+  assert.equal(vendorAttempt.ok, false);
+
+  const rejectNoReason = applyListingApprovalDecision(pendingListing, {
+    actorId: "admin-1",
+    actorRole: "super_admin",
+    action: "reject",
+    reason: "",
+  });
+  assert.equal(rejectNoReason.ok, false);
+
+  const approvedNew = applyListingApprovalDecision(pendingListing, {
+    actorId: "admin-1",
+    actorRole: "super_admin",
+    action: "approve",
+  });
+  assert.equal(approvedNew.ok, true);
+  assert.equal(approvedNew.listing.approvalStatus, "approved");
+  assert.equal(approvedNew.listing.active, true);
+  assert.equal(approvedNew.audit.action, "approve");
+
+  // TEST 5 & TEST 16: Pending price change (₹310) does NOT affect active selling price (₹280) until approved.
+  const pendingPriceListing = listings.find((l) => l.id === "lst-2");
+  assert.ok(pendingPriceListing);
+  assert.equal(getActiveListingPrice(pendingPriceListing), 280);
+  const approvedPrice = applyListingApprovalDecision(pendingPriceListing, {
+    actorId: "admin-1",
+    actorRole: "super_admin",
+    action: "approve",
+  });
+  assert.equal(approvedPrice.ok, true);
+  assert.equal(getActiveListingPrice(approvedPrice.listing), 310);
+  assert.equal(approvedPrice.listing.pendingPrice, undefined);
+
+  // TEST 6, 7, 8, 9, 17: 3-farm cart splits into 1 parent order + 3 farm sub-orders with strict vendor isolation.
+  const orderItems = [
+    {
+      id: "oi-1",
+      productId: "mango-1",
+      variantId: "v1",
+      name: "Alphonso Mango",
+      image: "",
+      sellerName: "Green Valley Farm",
+      packLabel: "1 kg",
+      quantity: 2,
+      price: 250,
+      mrp: 300,
+      lineTotal: 500,
+      farmListingId: "lst-1",
+      vendorId: "v-1",
+      farmId: "farm-a",
+      farmSlug: "green-valley",
+      farmName: "Green Valley Farm",
+    },
+    {
+      id: "oi-2",
+      productId: "mango-1",
+      variantId: "v1",
+      name: "Alphonso Mango",
+      image: "",
+      sellerName: "Organic Roots Farm",
+      packLabel: "1 kg",
+      quantity: 1,
+      price: 280,
+      mrp: 320,
+      lineTotal: 280,
+      farmListingId: "lst-2",
+      vendorId: "v-1",
+      farmId: "farm-b",
+      farmSlug: "organic-roots",
+      farmName: "Organic Roots Farm",
+    },
+    {
+      id: "oi-3",
+      productId: "mango-1",
+      variantId: "v1",
+      name: "Alphonso Mango",
+      image: "",
+      sellerName: "Sunshine Farm",
+      packLabel: "1 kg",
+      quantity: 1,
+      price: 220,
+      mrp: 260,
+      lineTotal: 220,
+      farmListingId: "lst-3",
+      vendorId: "v-2",
+      farmId: "farm-c",
+      farmSlug: "sunshine-farm",
+      farmName: "Sunshine Farm",
+    },
+  ];
+
+  const subOrders = splitOrderIntoSubOrders("ORD-1001", orderItems, 200, "2026-11-25T10:00:00Z");
+  assert.equal(subOrders.length, 3);
+  assert.equal(subOrders.reduce((s, o) => s + o.discount, 0), 200);
+  assert.equal(subOrders.reduce((s, o) => s + o.total, 0), 800);
+  assert.equal(subOrders.every((s) => Boolean(s.farmName) && s.items[0].farmId === s.farmId), true);
+
+  // Vendor A (v-1) sees only v-1 sub-orders; Vendor B (v-2) sees only v-2 sub-orders.
+  assert.equal(filterSubOrdersForVendor(subOrders, "v-1").length, 2);
+  assert.equal(filterSubOrdersForVendor(subOrders, "v-2").length, 1);
+  assert.equal(canVendorAccessEntity("vendor", "v-1", "v-2"), false);
+  assert.equal(canVendorAccessEntity("vendor", "v-1", "v-1"), true);
+  assert.equal(canVendorAccessEntity("super_admin", null, "v-2"), true);
+
+  // Parent status reflects combined sub-order fulfilment statuses.
+  assert.equal(deriveParentOrderStatus(subOrders), "placed");
+  subOrders[0].status = "delivered";
+  assert.equal(deriveParentOrderStatus(subOrders), "out-for-delivery");
+  subOrders[1].status = "delivered";
+  subOrders[2].status = "delivered";
+  assert.equal(deriveParentOrderStatus(subOrders), "delivered");
+});
+
+test("FRSH20 coupon & centralized pricing engine (TESTS 10-14): 20% discount, live recalculation, and expired/invalid rejection", async () => {
+  const { validateAndComputeCoupon, calculateCartPricing } = await import("../src/lib/pricing.ts");
+
+  // TEST 10 & 11 & 12: Product subtotal ₹1,000 + FRSH20 (20%) => ₹200 discount, ₹800 eligible subtotal.
+  const lines1000 = [
+    { productId: "p1", variantId: "v1", quantity: 4, unitPrice: 250, mrp: 300, farmId: "farm-a" },
+  ];
+  const res = validateAndComputeCoupon("FRSH20", lines1000);
+  assert.equal(res.ok, true);
+  assert.equal(res.coupon?.code, "FRSH20");
+  assert.equal(res.coupon?.discount, 200);
+  assert.equal(res.eligibleSubtotal, 1000);
+
+  const pricing = calculateCartPricing(lines1000, res.coupon ?? null, { includeEstimatedFees: false });
+  assert.equal(pricing.totals.subtotal, 1000);
+  assert.equal(pricing.totals.discount, 200);
+  assert.equal(pricing.totals.total, 800);
+  assert.equal(pricing.priceSnapshot.couponCode, "FRSH20");
+
+  // TEST 13: Changing quantity from 4 -> 6 (subtotal ₹1,500) recalculates FRSH20 discount to ₹300.
+  const lines1500 = [
+    { productId: "p1", variantId: "v1", quantity: 6, unitPrice: 250, mrp: 300, farmId: "farm-a" },
+  ];
+  const resUpdated = validateAndComputeCoupon("FRSH20", lines1500);
+  assert.equal(resUpdated.ok, true);
+  assert.equal(resUpdated.coupon?.discount, 300);
+
+  // TEST 14: Invalid or expired coupon is rejected.
+  const invalidRes = validateAndComputeCoupon("NOTACOUPON", lines1000);
+  assert.equal(invalidRes.ok, false);
+
+  const expiredRes = validateAndComputeCoupon("OLD20", lines1000, {
+    catalog: [
+      {
+        code: "OLD20",
+        description: "Expired promo",
+        type: "percent",
+        value: 20,
+        minOrder: 100,
+        expiry: "2020-01-01T00:00:00.000Z",
+        terms: [],
+      },
+    ],
+    now: new Date("2026-11-25T00:00:00.000Z"),
+  });
+  assert.equal(expiredRes.ok, false);
+  assert.match(expiredRes.message, /expired/i);
+
+  // Verify PrestaShop v1.4.0 module has FRSH20 server-side validation & multi-vendor tables.
+  const apiPhp = readFileSync(
+    new URL("../prestashop-module/mithranagroapp/classes/HeadlessCustomerApi.php", import.meta.url),
+    "utf8",
+  );
+  assert.match(apiPhp, /coupons:validate/);
+  assert.match(apiPhp, /marketplace:listings/);
+  assert.match(apiPhp, /FRSH20/);
+  assert.match(apiPhp, /vendor:suborders:list/);
+  assert.match(apiPhp, /admin:approvals:decide/);
+});
+
+test("Phase 3 marketplace integration: sub-order parsing, Operational App delivery statuses, interactive farm selection, and backend coupon validation", async () => {
+  const { parseCustomerOrder, normalizeTrackingStatus } = await import("../src/lib/customer-order.ts");
+
+  // Scenario F: Operational App delivery statuses normalize consistently
+  assert.equal(normalizeTrackingStatus("Order placed", "placed"), "placed");
+  assert.equal(normalizeTrackingStatus("Order confirmed", "placed"), "confirmed");
+  assert.equal(normalizeTrackingStatus("Preparing order", "placed"), "packed");
+  assert.equal(normalizeTrackingStatus("Ready for dispatch", "placed"), "out-for-delivery");
+  assert.equal(normalizeTrackingStatus("Picked up by delivery", "placed"), "out-for-delivery");
+  assert.equal(normalizeTrackingStatus("Out for delivery", "placed"), "out-for-delivery");
+  assert.equal(normalizeTrackingStatus("Delivered", "placed"), "delivered");
+
+  // Scenario B & C: Parent order with 3 farm sub-orders parses cleanly preserving farm & listing IDs
+  const parsed = parseCustomerOrder({
+    id: "2001",
+    reference: "AGRO-2001",
+    userId: "12",
+    items: [
+      {
+        id: "1",
+        productId: "10",
+        variantId: "10-0",
+        name: "Organic Tomatoes",
+        image: "",
+        sellerName: "Green Valley Farm",
+        packLabel: "1 kg",
+        quantity: 2,
+        price: 60,
+        mrp: 75,
+        lineTotal: 120,
+        farmListingId: "lst-101",
+        vendorId: "v-1",
+        farmId: "farm-a",
+        farmSlug: "green-valley",
+        farmName: "Green Valley Farm",
+      },
+      {
+        id: "2",
+        productId: "10",
+        variantId: "10-0",
+        name: "Organic Tomatoes",
+        image: "",
+        sellerName: "Sunrise Farm",
+        packLabel: "1 kg",
+        quantity: 2,
+        price: 55,
+        mrp: 70,
+        lineTotal: 110,
+        farmListingId: "lst-102",
+        vendorId: "v-2",
+        farmId: "farm-b",
+        farmSlug: "sunrise-farm",
+        farmName: "Sunrise Farm",
+      },
+    ],
+    status: "placed",
+    placedAt: "2026-11-26 10:00:00",
+    scheduledSlot: "Delivery via store carrier",
+    address: {
+      id: "5",
+      label: "Home",
+      name: "Test Customer",
+      phone: "9876543210",
+      line1: "12, Main Rd",
+      city: "Chennai",
+      state: "Tamil Nadu",
+      pincode: "600001",
+      type: "home",
+      isDefault: true,
+    },
+    paymentMethod: "Cash on Delivery",
+    paymentId: "Not applicable for Cash on Delivery",
+    paymentStatus: "pending",
+    totals: {
+      subtotal: 230,
+      mrpTotal: 290,
+      savings: 60,
+      deliveryFee: 0,
+      handlingFee: 0,
+      greenFee: 0,
+      discount: 0,
+      tax: 0,
+      total: 230,
+    },
+    invoiceNo: "Not issued",
+    tracking: [
+      {
+        id: "t1",
+        status: "placed",
+        title: "Order placed",
+        description: "Order received.",
+        timestamp: "2026-11-26 10:00:00",
+        completed: true,
+      },
+    ],
+    subOrders: [
+      {
+        id: "2001-SUB-1",
+        parentOrderId: "2001",
+        vendorId: "v-1",
+        farmId: "farm-a",
+        farmName: "Green Valley Farm",
+        status: "packed",
+        items: [
+          {
+            id: "1",
+            productId: "10",
+            variantId: "10-0",
+            name: "Organic Tomatoes",
+            image: "",
+            sellerName: "Green Valley Farm",
+            packLabel: "1 kg",
+            quantity: 2,
+            price: 60,
+            mrp: 75,
+            lineTotal: 120,
+            farmListingId: "lst-101",
+            vendorId: "v-1",
+            farmId: "farm-a",
+            farmName: "Green Valley Farm",
+          },
+        ],
+        subtotal: 120,
+        discount: 0,
+        total: 120,
+        tracking: [
+          {
+            id: "st1",
+            status: "packed",
+            title: "Preparing order",
+            description: "Packing at Green Valley Farm.",
+            timestamp: "2026-11-26 11:00:00",
+            completed: true,
+          },
+        ],
+      },
+    ],
+    canCancel: false,
+    canReturn: false,
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.subOrders?.length, 1);
+  assert.equal(parsed.subOrders?.[0].farmName, "Green Valley Farm");
+  assert.equal(parsed.subOrders?.[0].status, "packed");
+  assert.equal(parsed.items[0].farmListingId, "lst-101");
+  assert.equal(parsed.items[1].farmListingId, "lst-102");
+
+  // Verify frontend wiring for backend coupon validation, interactive farm selection & order confirmation sub-orders
+  const summarySrc = readFileSync(new URL("../src/components/cart/order-summary.tsx", import.meta.url), "utf8");
+  assert.match(summarySrc, /\/api\/customer\/coupons\/validate/);
+  const detailsSrc = readFileSync(new URL("../src/components/product/product-details.tsx", import.meta.url), "utf8");
+  assert.match(detailsSrc, /onSelectListing=\{setSelectedListing\}/);
+  const confirmSrc = readFileSync(new URL("../src/app/(shop)/order-confirmation/page.tsx", import.meta.url), "utf8");
+  assert.match(confirmSrc, /order\.subOrders/);
+});
+
+test("Phase 4.2 PrestaShop module v1.5.0 operational schema, upgrade script, and API contracts", () => {
+  const mainPhp = readFileSync(
+    new URL("../prestashop-module/mithranagroapp/mithranagroapp.php", import.meta.url),
+    "utf8",
+  );
+  const upgrade150 = readFileSync(
+    new URL("../prestashop-module/mithranagroapp/upgrade/upgrade-1.5.0.php", import.meta.url),
+    "utf8",
+  );
+  const opsApiPhp = readFileSync(
+    new URL("../prestashop-module/mithranagroapp/classes/OperationalMarketplaceApi.php", import.meta.url),
+    "utf8",
+  );
+  const customerApiPhp = readFileSync(
+    new URL("../prestashop-module/mithranagroapp/classes/HeadlessCustomerApi.php", import.meta.url),
+    "utf8",
+  );
+
+  // 1. Module version 1.6.0 & all 5 additive operational tables
+  assert.match(mainPhp, /\$this->version\s*=\s*'1\.[56]\.0'/);
+  assert.match(mainPhp, /function operationalTableQueries\(\)/);
+  for (const table of [
+    "mithranagro_ops_user",
+    "mithranagro_ops_session",
+    "mithranagro_delivery_partner",
+    "mithranagro_delivery_assignment",
+    "mithranagro_delivery_history",
+  ]) {
+    assert.match(mainPhp, new RegExp(table), `Missing table ${table} in mithranagroapp.php`);
+  }
+
+  // 2. Idempotent upgrade-1.5.0.php
+  assert.match(upgrade150, /function upgrade_module_1_5_0\(\$module\)/);
+  assert.match(upgrade150, /operationalTableQueries\(\)/);
+  assert.match(upgrade150, /INFORMATION_SCHEMA\.COLUMNS/);
+  assert.match(upgrade150, /order_vendor_farm/);
+
+  // 3. OperationalMarketplaceApi role-based auth & all 25 ops:* actions
+  assert.match(opsApiPhp, /password_verify\(/);
+  assert.match(opsApiPhp, /hash\('sha256'/);
+  assert.match(opsApiPhp, /requireOpsUser\(/);
+  for (const role of ["super_admin", "vendor", "delivery"]) {
+    assert.match(opsApiPhp, new RegExp(`'${role}'`), `Missing role ${role}`);
+  }
+  const requiredOpsActions = [
+    "ops:login",
+    "ops:session",
+    "ops:logout",
+    "ops:vendor:profile:get",
+    "ops:vendor:profile:update",
+    "ops:vendor:farms:list",
+    "ops:vendor:farms:save",
+    "ops:vendor:listings:list",
+    "ops:vendor:listings:save",
+    "ops:vendor:inventory:update",
+    "ops:vendor:suborders:list",
+    "ops:vendor:suborders:get",
+    "ops:vendor:suborders:update-status",
+    "ops:delivery:register",
+    "ops:delivery:jobs:list",
+    "ops:delivery:jobs:update-status",
+    "ops:delivery:history:list",
+    "ops:admin:overview",
+    "ops:admin:vendors:list",
+    "ops:admin:vendors:decide",
+    "ops:admin:farms:list",
+    "ops:admin:farms:decide",
+    "ops:admin:approvals:list",
+    "ops:admin:approvals:decide",
+    "ops:admin:orders:list",
+    "ops:admin:suborders:list",
+    "ops:admin:delivery:assign",
+    "ops:admin:delivery:list",
+    "ops:admin:delivery-partners:list",
+    "ops:admin:delivery-partners:decide",
+  ];
+  for (const action of requiredOpsActions) {
+    assert.match(opsApiPhp, new RegExp(`case '${action}':`), `Missing action ${action}`);
+  }
+
+  // Ensure no broken/non-existent column references remain in HeadlessCustomerApi
+  assert.doesNotMatch(customerApiPhp, /v\.`company_name`/);
+  assert.match(customerApiPhp, /v\.`business_name`/);
+  assert.doesNotMatch(opsApiPhp, /\$body\['action'\]/);
+  assert.match(opsApiPhp, /\$body\['decision'\]/);
+  assert.match(opsApiPhp, /password_fingerprint/);
+  assert.match(opsApiPhp, /enforceOpsRateLimit\(/);
+  assert.match(opsApiPhp, /pending_discount_percent/);
+
+  // Execute the PHP runtime & DDL schema verification harness
+  const phpRes = spawnSync("php", [fileURLToPath(new URL("./verify-ops-backend.php", import.meta.url))], {
+    encoding: "utf8",
+  });
+  assert.equal(phpRes.status, 0, `PHP runtime verification failed:\n${phpRes.stdout}\n${phpRes.stderr}`);
+  assert.match(phpRes.stdout, /ALL 20 PHP RUNTIME & SCHEMA VERIFICATION TESTS PASSED/);
+
+  // 4. Transactional delivery status updates & approval audit trail
+  assert.match(opsApiPhp, /START TRANSACTION/);
+  assert.match(opsApiPhp, /COMMIT/);
+  assert.match(opsApiPhp, /ROLLBACK/);
+  assert.match(opsApiPhp, /mithranagro_approval_audit/);
+  assert.match(opsApiPhp, /mithranagro_delivery_history/);
+
+  // 5. HeadlessCustomerApi wiring: ops:* delegation, transactional sub-order creation, subOrders hydration
+  assert.match(customerApiPhp, /strpos\(\$action, 'ops:'\) === 0/);
+  assert.match(customerApiPhp, /OperationalMarketplaceApi/);
+  assert.match(customerApiPhp, /function recordOrderSubOrdersTransactionally\(/);
+  assert.match(customerApiPhp, /function orderSubOrdersPayload\(/);
+  assert.match(customerApiPhp, /'subOrders' => \$this->orderSubOrdersPayload/);
+
+  // 6. Existing Customer App actions remain intact
+  for (const customerAction of [
+    "login",
+    "register",
+    "farms:list",
+    "farms:get",
+    "marketplace:listings",
+    "coupons:validate",
+    "checkout:create",
+    "orders:list",
+    "orders:get",
+  ]) {
+    assert.match(customerApiPhp, new RegExp(`case '${customerAction}':`), `Customer action ${customerAction} missing`);
+  }
+});
+
+test("Customer App order parser consumes v1.6.0 deliveryAssignment and deliveryBatches while staying backward-compatible", async () => {
+  const { parseCustomerOrder } = await import("../src/lib/customer-order.ts");
+
+  const parsed = parseCustomerOrder({
+    id: "6001",
+    reference: "AGRO6001",
+    userId: "42",
+    status: "packed",
+    placedAt: "2026-11-26 10:00:00",
+    scheduledSlot: "Unified Delivery",
+    address: {
+      id: "1",
+      label: "Home",
+      name: "Hari",
+      phone: "9876543210",
+      line1: "12 Main Rd",
+      city: "Madurai",
+      state: "Tamil Nadu",
+      pincode: "625001",
+    },
+    paymentMethod: "Cash on Delivery",
+    paymentId: "COD",
+    paymentStatus: "pending",
+    totals: {
+      subtotal: 690,
+      mrpTotal: 740,
+      savings: 50,
+      deliveryFee: 0,
+      handlingFee: 0,
+      greenFee: 0,
+      discount: 0,
+      tax: 0,
+      total: 690,
+    },
+    items: [
+      {
+        id: "1",
+        productId: "101",
+        variantId: "101:0",
+        name: "Organic Tomatoes",
+        image: "",
+        sellerName: "Green Valley Organics",
+        packLabel: "1kg",
+        quantity: 2,
+        price: 120,
+        mrp: 150,
+        lineTotal: 240,
+      },
+    ],
+    tracking: [],
+    canCancel: false,
+    canReturn: false,
+    deliveryAssignment: {
+      id: "10",
+      orderId: "6001",
+      deliveryPartnerId: "2",
+      deliveryPartnerName: "Suresh Delivery",
+      deliveryPartnerPhone: "9876509999",
+      deliveryPartnerVehicle: "Van",
+      deliveryPincode: "625001",
+      assignmentMode: "assisted",
+      status: "partially_delivered",
+      assignedAt: "2026-11-26 10:05:00",
+      updatedAt: "2026-11-26 15:00:00",
+    },
+    deliveryBatches: [
+      {
+        id: "1",
+        batchCode: "AGRO6001-FRESH",
+        category: "fresh_produce",
+        originType: "farm_shop",
+        status: "delivered",
+        slaDeadlineAt: "2026-11-27 10:00:00",
+        deliveredAt: "2026-11-26 15:00:00",
+        proofNote: "Handed to customer",
+        itemCount: 1,
+        warehouseDispatch: null,
+        updatedAt: "2026-11-26 15:00:00",
+      },
+      {
+        id: "2",
+        batchCode: "AGRO6001-WH",
+        category: "warehouse",
+        originType: "coimbatore_warehouse",
+        status: "in_intercity_transit",
+        slaDeadlineAt: null,
+        deliveredAt: null,
+        proofNote: "",
+        itemCount: 1,
+        warehouseDispatch: {
+          id: "1",
+          originHub: "Coimbatore Central Warehouse",
+          isLocalCoimbatore: false,
+          destinationPincode: "625001",
+          destinationArea: "Madurai Town",
+          status: "dispatched_from_coimbatore",
+          transportCarrier: "TN Agro Express",
+          transportReference: "CBE-MDU-9981",
+          dispatchedAt: "2026-11-26 16:00:00",
+          arrivedAt: null,
+          handedOverAt: null,
+          notes: "",
+        },
+        updatedAt: "2026-11-26 16:00:00",
+      },
+    ],
+  });
+
+  assert.ok(parsed);
+  assert.equal(parsed.deliveryAssignment?.deliveryPartnerName, "Suresh Delivery");
+  assert.equal(parsed.deliveryBatches?.length, 2);
+  assert.equal(parsed.deliveryBatches?.[0].category, "fresh_produce");
+  assert.equal(parsed.deliveryBatches?.[0].slaDeadlineAt, "2026-11-27 10:00:00");
+  assert.equal(parsed.deliveryBatches?.[1].warehouseDispatch?.originHub, "Coimbatore Central Warehouse");
+  assert.equal(parsed.deliveryBatches?.[1].slaDeadlineAt, null);
 });

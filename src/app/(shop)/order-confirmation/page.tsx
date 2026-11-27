@@ -100,19 +100,60 @@ function ConfirmationInner() {
         aria-label="Order summary"
       >
         <div className="flex items-center justify-between">
-          <h2 className="text-sm font-bold text-charcoal">Order summary</h2>
+          <div>
+            <h2 className="text-sm font-bold text-charcoal">Order summary</h2>
+            <p className="text-[11px] text-graymute">Parent Order #{order.reference ?? order.id}</p>
+          </div>
           <span className="text-xs text-graymute">Placed {formatDate(order.placedAt)}</span>
         </div>
-        <ul className="mt-3 divide-y divide-forest-50">
-          {order.items.map((item) => (
-            <li key={item.id} className="flex items-center justify-between gap-3 py-2.5 text-sm">
-              <span className="min-w-0 truncate text-charcoal">
-                {item.name} <span className="text-graymute">× {item.quantity}</span>
-              </span>
-              <span className="shrink-0 font-semibold text-charcoal">{formatPrice(item.lineTotal)}</span>
-            </li>
-          ))}
-        </ul>
+
+        {order.subOrders && order.subOrders.length > 0 ? (
+          <div className="mt-4 space-y-3">
+            {order.subOrders.map((sub) => (
+              <div key={sub.id} className="rounded-xl border border-forest-100 bg-forest-50/30 p-3">
+                <div className="mb-2 flex items-center justify-between text-xs">
+                  <span className="font-bold text-forest-900">{sub.farmName}</span>
+                  <span className="text-graymute">Sub-order {sub.id}</span>
+                </div>
+                <ul className="divide-y divide-forest-50">
+                  {sub.items.map((item) => (
+                    <li key={item.id} className="flex items-center justify-between gap-3 py-1.5 text-sm">
+                      <span className="min-w-0 truncate text-charcoal">
+                        {item.name} <span className="text-graymute">× {item.quantity}</span>
+                      </span>
+                      <span className="shrink-0 font-semibold text-charcoal">{formatPrice(item.lineTotal)}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <ul className="mt-3 divide-y divide-forest-50">
+            {order.items.map((item) => (
+              <li key={item.id} className="flex items-center justify-between gap-3 py-2.5 text-sm">
+                <span className="min-w-0 truncate text-charcoal">
+                  {item.name} <span className="text-graymute">× {item.quantity}</span>
+                  {(item.farmName || item.sellerName) && (
+                    <span className="block text-[11px] text-graymute">
+                      Supplied by {item.farmName || item.sellerName}
+                    </span>
+                  )}
+                </span>
+                <span className="shrink-0 font-semibold text-charcoal">{formatPrice(item.lineTotal)}</span>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {order.totals.discount > 0 && (
+          <div className="mt-3 flex items-center justify-between border-t border-forest-50 pt-2.5 text-sm">
+            <span className="text-graymute">
+              Coupon discount {order.couponCode ? `(${order.couponCode})` : ""}
+            </span>
+            <span className="font-semibold text-success">−{formatPrice(order.totals.discount)}</span>
+          </div>
+        )}
         <div className="mt-3 flex items-center justify-between border-t border-forest-50 pt-3 text-sm">
           <span className="font-bold text-charcoal">
             {order.paymentMethod} · {order.paymentStatus === "paid" ? "Paid" : "Payment due on delivery"}

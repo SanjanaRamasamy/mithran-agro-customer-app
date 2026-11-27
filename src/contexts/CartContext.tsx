@@ -5,17 +5,14 @@ import type { AppliedCoupon, CartItem, CartLine, CartTotals, Product } from "@/t
 import { useCatalog } from "@/contexts/CatalogContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { useToast } from "@/contexts/NotificationContext";
-import { COUPONS } from "@/data/offers";
 import { makeCartItemId } from "@/utils/product";
 import { readStorage, removeStorage, writeStorage } from "@/utils/storage";
 import { mergeCustomerCart, parseCustomerCart } from "@/utils/customer-sync";
 import {
-  DELIVERY_FEE,
-  FREE_DELIVERY_THRESHOLD,
-  GREEN_FEE,
-  HANDLING_FEE,
-  TAX_RATE,
-} from "@/constants";
+  calculateCartPricing,
+  validateAndComputeCoupon,
+  type PricableLine,
+} from "@/lib/pricing";
 
 const CART_KEY = "verdant.cart.v1";
 const SAVED_KEY = "verdant.saved.v1";
@@ -24,6 +21,17 @@ const COUPON_KEY = "verdant.coupon.v1";
 interface AddResult {
   ok: boolean;
   message: string;
+}
+
+export interface CartFarmSelection {
+  farmListingId: string;
+  vendorId: string;
+  farmId: string;
+  farmSlug?: string;
+  farmName: string;
+  listingPrice: number;
+  listingMrp: number;
+  stockQuantity?: number;
 }
 
 interface CartContextValue {
@@ -38,7 +46,12 @@ interface CartContextValue {
   setDrawerOpen: (open: boolean) => void;
   openDrawer: () => void;
   closeDrawer: () => void;
-  addItem: (productId: string, variantId: string, quantity?: number) => AddResult;
+  addItem: (
+    productId: string,
+    variantId: string,
+    quantity?: number,
+    farmSelection?: CartFarmSelection,
+  ) => AddResult;
   updateQuantity: (id: string, quantity: number) => void;
   removeItem: (id: string) => void;
   clearCart: () => void;
@@ -63,37 +76,28 @@ function resolveLines(
         ? product.variants[0]
         : undefined);
     if (!variant) return [];
-    return [{ ...item, product, variant, lineTotal: variant.price * item.quantity }];
+    const effectivePrice = item.listingPrice ?? variant.price;
+    const effectiveMrp = Math.max(effectivePrice, item.listingMrp ?? variant.mrp);
+    const effectiveVariant =
+      effectivePrice !== variant.price || effectiveMrp !== variant.mrp
+        ? { ...variant, price: effectivePrice, mrp: effectiveMrp }
+        : variant;
+    return [{ ...item, product, variant: effectiveVariant, lineTotal: effectivePrice * item.quantity }];
   });
 }
 
-function computeTotals(
-  lines: CartLine[],
-  coupon: AppliedCoupon | null
-): CartTotals {
-  const subtotal = lines.reduce((sum, l) => sum + l.lineTotal, 0);
-  const mrpTotal = lines.reduce((sum, l) => sum + l.variant.mrp * l.quantity, 0);
-  const discount = coupon?.discount ?? 0;
-  const deliveryFee =
-    subtotal === 0 || subtotal >= FREE_DELIVERY_THRESHOLD || coupon?.type === "free-delivery"
-      ? 0
-      : DELIVERY_FEE;
-  const handlingFee = subtotal === 0 ? 0 : HANDLING_FEE;
-  const greenFee = subtotal === 0 ? 0 : GREEN_FEE;
-  const taxable = Math.max(0, subtotal - discount);
-  const tax = subtotal === 0 ? 0 : Math.round(taxable * TAX_RATE);
-  const total = Math.max(0, taxable + deliveryFee + handlingFee + greenFee + tax);
-  return {
-    subtotal,
-    mrpTotal,
-    savings: mrpTotal - subtotal,
-    deliveryFee,
-    handlingFee,
-    greenFee,
-    discount,
-    tax,
-    total,
-  };
+function toPricableLines(lines: CartLine[]): PricableLine[] {
+  return lines.map((l) => ({
+    productId: l.productId,
+    variantId: l.variantId,
+    quantity: l.quantity,
+    unitPrice: l.variant.price,
+    mrp: l.variant.mrp,
+    farmListingId: l.farmListingId,
+    farmId: l.farmId,
+    vendorId: l.vendorId,
+    categorySlugs: l.product.prestaShop?.categorySlugs ?? (l.product.categoryId ? [l.product.categoryId] : undefined),
+  }));
 }
 
 export function CartProvider({ children }: { children: React.ReactNode }) {
@@ -135,7 +139,7 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       };
     }
 
-    setCouponCode(null);
+    setCouponCode(readStorage<string | null>(COUPON_KEY, null));
     const loadCustomerCart = async () => {
       try {
         const response = await fetch("/api/customer/cart", { cache: "no-store" });
@@ -236,33 +240,34 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
     if (storageOwner === null && !user) writeStorage(SAVED_KEY, savedForLater);
   }, [savedForLater, storageOwner, user]);
   useEffect(() => {
-    if (storageOwner === null && !user) writeStorage(COUPON_KEY, couponCode);
-  }, [couponCode, storageOwner, user]);
+    if (storageOwner !== undefined) writeStorage(COUPON_KEY, couponCode);
+  }, [couponCode, storageOwner]);
 
   const lines = useMemo(() => resolveLines(visibleItems, productsById), [visibleItems, productsById]);
   const savedLines = useMemo(() => resolveLines(visibleSavedForLater, productsById), [visibleSavedForLater, productsById]);
+  const pricableLines = useMemo(() => toPricableLines(lines), [lines]);
 
   const coupon = useMemo<AppliedCoupon | null>(() => {
-    if (!couponCode) return null;
-    const c = COUPONS.find((x) => x.code === couponCode);
-    if (!c) return null;
-    const subtotal = lines.reduce((s, l) => s + l.lineTotal, 0);
-    let discount = 0;
-    if (c.type === "percent") {
-      discount = Math.min(Math.round((subtotal * c.value) / 100), c.maxDiscount ?? Infinity);
-    } else if (c.type === "flat") {
-      discount = Math.min(c.value, subtotal);
-    }
-    return { code: c.code, description: c.description, discount, type: c.type, value: c.value };
-  }, [couponCode, lines]);
+    if (!couponCode || pricableLines.length === 0) return null;
+    const result = validateAndComputeCoupon(couponCode, pricableLines);
+    return result.ok && result.coupon ? result.coupon : null;
+  }, [couponCode, pricableLines]);
 
-  const totals = useMemo(() => computeTotals(lines, coupon), [lines, coupon]);
+  const totals = useMemo(
+    () => calculateCartPricing(pricableLines, coupon).totals,
+    [pricableLines, coupon],
+  );
 
   const openDrawer = useCallback(() => setDrawerOpen(true), []);
   const closeDrawer = useCallback(() => setDrawerOpen(false), []);
 
   const addItem = useCallback(
-    (productId: string, variantId: string, quantity = 1): AddResult => {
+    (
+      productId: string,
+      variantId: string,
+      quantity = 1,
+      farmSelection?: CartFarmSelection,
+    ): AddResult => {
       if (!hasCurrentStorage) {
         return { ok: false, message: "Your saved basket is still loading." };
       }
@@ -274,15 +279,20 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
       }
       if (!variant.inStock) return { ok: false, message: `${product.name} is out of stock` };
 
-      const id = makeCartItemId(productId, variantId);
+      const baseId = makeCartItemId(productId, variantId);
+      const id = farmSelection ? `${baseId}:${farmSelection.farmListingId}` : baseId;
       const existing = visibleItems.find((item) =>
-        item.productId === productId &&
-        (item.variantId === variantId || item.variantId === `prestashop-${productId}`)
+        farmSelection
+          ? item.id === id
+          : item.productId === productId &&
+            !item.farmListingId &&
+            (item.variantId === variantId || item.variantId === `prestashop-${productId}`)
       );
       const requestedQuantity = Math.max(product.prestaShop.minimumQuantity, quantity);
       const nextQuantity = requestedQuantity + (existing?.quantity ?? 0);
-      if (nextQuantity > product.prestaShop.quantity) {
-        return { ok: false, message: `Only ${product.prestaShop.quantity} ${product.prestaShop.unit || "units"} available` };
+      const maxAvailable = farmSelection?.stockQuantity ?? product.prestaShop.quantity;
+      if (nextQuantity > maxAvailable) {
+        return { ok: false, message: `Only ${maxAvailable} ${product.prestaShop.unit || "units"} available` };
       }
 
       setItems((prev) => {
@@ -295,10 +305,32 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
         }
         return [
           ...prev,
-          { id, productId, variantId, quantity: requestedQuantity, addedAt: new Date().toISOString() },
+          {
+            id,
+            productId,
+            variantId,
+            quantity: requestedQuantity,
+            addedAt: new Date().toISOString(),
+            ...(farmSelection
+              ? {
+                  farmListingId: farmSelection.farmListingId,
+                  vendorId: farmSelection.vendorId,
+                  farmId: farmSelection.farmId,
+                  farmSlug: farmSelection.farmSlug,
+                  farmName: farmSelection.farmName,
+                  listingPrice: farmSelection.listingPrice,
+                  listingMrp: farmSelection.listingMrp,
+                }
+              : {}),
+          },
         ];
       });
-      return { ok: true, message: `${product.name} added to basket` };
+      return {
+        ok: true,
+        message: farmSelection
+          ? `${product.name} from ${farmSelection.farmName} added to basket`
+          : `${product.name} added to basket`,
+      };
     },
     [hasCurrentStorage, visibleItems, productsById]
   );
@@ -376,19 +408,14 @@ export function CartProvider({ children }: { children: React.ReactNode }) {
 
   const applyCoupon = useCallback(
     (code: string): AddResult => {
-      const c = COUPONS.find((x) => x.code.toUpperCase() === code.trim().toUpperCase());
-      if (!c) return { ok: false, message: "Invalid coupon code. Try FRESH20 or GREEN50." };
-      const subtotal = lines.reduce((s, l) => s + l.lineTotal, 0);
-      if (subtotal < c.minOrder) {
-        return {
-          ok: false,
-          message: `Add items worth ₹${Math.ceil(c.minOrder - subtotal)} more to use ${c.code}.`,
-        };
+      const result = validateAndComputeCoupon(code, pricableLines);
+      if (!result.ok || !result.coupon) {
+        return { ok: false, message: result.message };
       }
-      setCouponCode(c.code);
-      return { ok: true, message: `${c.code} applied — ${c.description}` };
+      setCouponCode(result.coupon.code);
+      return { ok: true, message: result.message };
     },
-    [lines]
+    [pricableLines]
   );
 
   const removeCoupon = useCallback(() => setCouponCode(null), []);

@@ -200,14 +200,126 @@ export interface SavedPaymentMethod {
   isDefault: boolean;
 }
 
+/* --------------------- Multi-Vendor Marketplace ----------------- */
+
+export type ApprovalStatus =
+  | "draft"
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "suspended";
+
+export interface Vendor {
+  id: string;
+  customerId?: string;
+  businessName: string;
+  slug: string;
+  email: string;
+  phone?: string;
+  status: ApprovalStatus;
+  rejectionReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FarmProductListing {
+  id: string;
+  productId: string;
+  vendorId: string;
+  farmId: string;
+  farmSlug: string;
+  farmName: string;
+  farmLocation: string;
+  farmImage?: string;
+  isVerifiedFarm: boolean;
+  sellerRating: number;
+  sellingPrice: number;
+  mrp: number;
+  approvedDiscountPercent: number;
+  stockQuantity: number;
+  minOrderQuantity: number;
+  variations?: string[];
+  productCondition?: string;
+  deliveryEstimate?: string;
+  deliveryAvailable: boolean;
+  approvalStatus: ApprovalStatus;
+  rejectionReason?: string;
+  active: boolean;
+  /** Pending vendor price change awaiting super-admin approval (never applied to active price). */
+  pendingPrice?: number;
+  pendingDiscountPercent?: number;
+  updatedAt: string;
+}
+
+export interface ListingApprovalAudit {
+  id: string;
+  entityType: "vendor" | "farm" | "listing" | "price_change" | "discount";
+  entityId: string;
+  actorId: string;
+  actorRole: "super_admin" | "vendor";
+  action: "submit" | "approve" | "reject" | "suspend" | "update";
+  previousStatus?: ApprovalStatus;
+  nextStatus: ApprovalStatus;
+  reason?: string;
+  timestamp: string;
+}
+
+export interface OrderSubOrder {
+  id: string;
+  parentOrderId: string;
+  vendorId: string;
+  farmId: string;
+  farmSlug?: string;
+  farmName: string;
+  status: OrderStatus;
+  items: OrderItem[];
+  subtotal: number;
+  discount: number;
+  total: number;
+  tracking: TrackingEvent[];
+  deliveryEstimate?: string;
+}
+
+export interface OrderPriceSnapshot {
+  capturedAt: string;
+  currency: "INR";
+  couponCode?: string;
+  items: Array<{
+    productId: string;
+    variantId: string;
+    farmListingId?: string;
+    farmId?: string;
+    vendorId?: string;
+    unitPrice: number;
+    mrp: number;
+    quantity: number;
+    lineSubtotal: number;
+  }>;
+  subtotal: number;
+  discount: number;
+  deliveryFee: number;
+  handlingFee: number;
+  greenFee: number;
+  tax: number;
+  total: number;
+}
+
 /* ------------------------------ Cart ---------------------------- */
 
 export interface CartItem {
-  id: string; // unique line id: productId:variantId
+  id: string; // unique line id: productId:variantId or productId:variantId:farmListingId
   productId: string;
   variantId: string;
   quantity: number;
   addedAt: string;
+  /** Selected farm listing metadata for multi-vendor purchases. */
+  farmListingId?: string;
+  vendorId?: string;
+  farmId?: string;
+  farmSlug?: string;
+  farmName?: string;
+  listingPrice?: number;
+  listingMrp?: number;
 }
 
 export interface CartLine extends CartItem {
@@ -260,6 +372,11 @@ export interface OrderItem {
   price: number;
   mrp: number;
   lineTotal: number;
+  farmListingId?: string;
+  vendorId?: string;
+  farmId?: string;
+  farmSlug?: string;
+  farmName?: string;
 }
 
 export interface TrackingEvent {
@@ -269,6 +386,49 @@ export interface TrackingEvent {
   description: string;
   timestamp: string;
   completed: boolean;
+}
+
+export interface OrderDeliveryAssignment {
+  id: string;
+  orderId: string;
+  deliveryPartnerId: string | null;
+  deliveryPartnerName: string;
+  deliveryPartnerPhone: string;
+  deliveryPartnerVehicle: string;
+  deliveryPincode: string;
+  assignmentMode: string;
+  status: string;
+  assignedAt: string | null;
+  updatedAt: string;
+}
+
+export interface OrderWarehouseDispatch {
+  id: string;
+  originHub: string;
+  isLocalCoimbatore: boolean;
+  destinationPincode: string;
+  destinationArea: string;
+  status: string;
+  transportCarrier: string;
+  transportReference: string;
+  dispatchedAt: string | null;
+  arrivedAt: string | null;
+  handedOverAt: string | null;
+  notes: string;
+}
+
+export interface OrderDeliveryBatch {
+  id: string;
+  batchCode: string;
+  category: "fresh_produce" | "warehouse" | string;
+  originType: string;
+  status: string;
+  slaDeadlineAt: string | null;
+  deliveredAt: string | null;
+  proofNote: string;
+  itemCount: number;
+  warehouseDispatch: OrderWarehouseDispatch | null;
+  updatedAt: string;
 }
 
 export interface Order {
@@ -291,6 +451,10 @@ export interface Order {
   canCancel: boolean;
   canReturn: boolean;
   deliveryPartner?: string;
+  deliveryAssignment?: OrderDeliveryAssignment | null;
+  deliveryBatches?: OrderDeliveryBatch[];
+  subOrders?: OrderSubOrder[];
+  priceSnapshot?: OrderPriceSnapshot;
 }
 
 /* ----------------------------- Reviews -------------------------- */
@@ -322,6 +486,9 @@ export interface WishlistEntry {
   productId: string;
   addedAt: string;
   note?: string;
+  farmListingId?: string;
+  farmId?: string;
+  farmName?: string;
 }
 
 /* -------------------------- Notifications ----------------------- */
@@ -343,12 +510,18 @@ export interface AppNotification {
 
 export interface Coupon {
   code: string;
+  aliases?: string[];
   description: string;
   type: "percent" | "flat" | "free-delivery";
   value: number;
   minOrder: number;
   maxDiscount?: number;
+  startsAt?: string;
   expiry: string;
+  farmId?: string;
+  categorySlugs?: string[];
+  stackable?: boolean;
+  active?: boolean;
   terms: string[];
 }
 

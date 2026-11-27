@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { Menu, X, ChevronDown, Home, LayoutGrid, BadgePercent, Tractor, Phone } from "lucide-react";
+import { Menu, X, ChevronDown, Home, LayoutGrid, BadgePercent, Tractor, Phone, Sprout } from "lucide-react";
 import { AgroBrandMark } from "@/components/ui/brand-mark";
 import { useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
@@ -25,53 +25,63 @@ export function Header() {
 
   return (
     <header className="sticky top-0 z-40">
+      {/* Announcement bar */}
+      <div className="border-b border-forest-100/80 bg-lime-soft/90 px-4 py-1.5 text-center text-[11px] font-semibold text-forest-950 sm:text-xs">
+        <p className="mx-auto flex max-w-7xl items-center justify-center gap-1.5">
+          <Sprout className="hidden size-3.5 shrink-0 text-forest-700 sm:inline-block" aria-hidden />
+          <span>Produce, pantry staples, farm supplies and apparel from independent farms.</span>
+        </p>
+      </div>
+
       <div
         className={cn(
           "border-b transition-all duration-300",
-          scrolled ? "glass-strong border-white/60" : "border-transparent bg-warm/80 backdrop-blur-md"
+          scrolled ? "glass-strong border-white/60" : "border-forest-100/70 bg-warm/90 backdrop-blur-md"
         )}
       >
-        {/* Row 1: logo · location · search · actions */}
-        <div className="mx-auto flex h-16 max-w-7xl items-center gap-3 px-4 sm:gap-4 lg:px-6">
-          <button
-            className="flex size-10 items-center justify-center rounded-xl text-charcoal transition hover:bg-forest-50 lg:hidden"
-            onClick={() => setMobileMenuOpen((v) => !v)}
-            aria-expanded={mobileMenuOpen}
-            aria-label={mobileMenuOpen ? "Close menu" : "Open menu"}
-          >
-            {mobileMenuOpen ? <X className="size-5" aria-hidden /> : <Menu className="size-5" aria-hidden />}
-          </button>
+        {/* Reference-aligned 3-column desktop / 2-column mobile header */}
+        <div className="mx-auto grid max-w-7xl grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 px-4 py-2.5 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:gap-x-6 lg:px-6">
+          {/* Left: mobile menu toggle + logo */}
+          <div className="flex items-center gap-2">
+            <button
+              className="flex size-9 items-center justify-center rounded-xl text-charcoal transition hover:bg-forest-50 lg:hidden"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              aria-expanded={mobileMenuOpen}
+              aria-label={mobileMenuOpen ? "Close menu" : "Open menu"}
+            >
+              {mobileMenuOpen ? <X className="size-5" aria-hidden /> : <Menu className="size-5" aria-hidden />}
+            </button>
 
-          <Link href="/" className="flex shrink-0 items-center" aria-label={`${SITE.name} home`}>
-            <AgroBrandMark />
-          </Link>
+            <Link href="/" className="flex shrink-0 items-center" aria-label={`${SITE.name} home`}>
+              <AgroBrandMark />
+            </Link>
+          </div>
 
-          <div className="hidden md:block">
+          {/* Center (desktop): large rounded pill search bar */}
+          <div className="mx-auto hidden w-full max-w-[36rem] lg:block">
+            <SearchBar />
+          </div>
+
+          {/* Right: stacked two rows — actions on row 1, location selector pill on row 2 */}
+          <div className="flex flex-col items-end gap-1.5 justify-self-end">
+            <div className="flex items-center gap-0.5 sm:gap-1">
+              <NotificationsBell />
+              <WishlistLink />
+              <CartLink />
+              <div className="ml-0.5">
+                <AccountMenu />
+              </div>
+            </div>
             <LocationSelector />
           </div>
 
-          <div className="mx-auto hidden w-full max-w-xl lg:block">
-            <SearchBar />
-          </div>
-
-          <div className="ml-auto flex items-center gap-0.5 sm:gap-1">
-            <NotificationsBell />
-            <WishlistLink />
-            <CartLink />
-            <div className="ml-1 hidden sm:block">
-              <AccountMenu />
-            </div>
-          </div>
-        </div>
-
-        {/* Row 2: mobile search */}
-        <div className="border-t border-forest-50/60 px-4 pb-3 pt-2 lg:hidden">
-          <div className="mx-auto max-w-2xl md:hidden">
+          {/* Mobile/tablet full-width search bar */}
+          <div className="col-span-2 lg:hidden">
             <SearchBar />
           </div>
         </div>
 
-        {/* Row 3: desktop mega-menu navigation */}
+        {/* Desktop navigation menu */}
         <MegaMenu />
       </div>
 

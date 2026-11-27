@@ -71,7 +71,7 @@ function Field({
 
 export function CheckoutForm() {
   const router = useRouter();
-  const { lines, clearCart } = useCart();
+  const { lines, clearCart, coupon } = useCart();
   const { user, addresses, addAddress, isAuthenticated } = useAuth();
   const { placeOrder } = useOrders();
   const { toast } = useToast();
@@ -106,14 +106,16 @@ export function CheckoutForm() {
   const quoteKey = useMemo(
     () => JSON.stringify([
       selectedAddressId,
+      coupon?.code ?? "",
       lines.map((line) => [
         line.product.prestaShop?.productId ?? "",
         line.product.prestaShop?.defaultAttributeId ?? "0",
+        line.farmListingId ?? "",
         line.quantity,
         line.variant.price,
       ]),
     ]),
-    [lines, selectedAddressId],
+    [lines, selectedAddressId, coupon?.code],
   );
   const currentQuote = quote?.key === quoteKey ? quote : null;
 
@@ -238,9 +240,11 @@ export function CheckoutForm() {
           cache: "no-store",
           body: JSON.stringify({
             addressId: address.id,
+            ...(coupon?.code ? { couponCode: coupon.code } : {}),
             items: lines.map((line) => ({
               productId: line.product.prestaShop?.productId,
               attributeId: Number(line.product.prestaShop?.defaultAttributeId ?? 0),
+              ...(line.farmListingId ? { farmListingId: line.farmListingId, farmId: line.farmId, vendorId: line.vendorId } : {}),
               quantity: line.quantity,
             })),
           }),
@@ -277,9 +281,11 @@ export function CheckoutForm() {
           addressId: address.id,
           idempotencyKey: idempotencyKey.current,
           expectedTotal: currentQuote.total,
+          ...(coupon?.code ? { couponCode: coupon.code } : {}),
           items: lines.map((line) => ({
             productId: line.product.prestaShop?.productId,
             attributeId: Number(line.product.prestaShop?.defaultAttributeId ?? 0),
+            ...(line.farmListingId ? { farmListingId: line.farmListingId, farmId: line.farmId, vendorId: line.vendorId } : {}),
             quantity: line.quantity,
           })),
         }),
@@ -605,7 +611,7 @@ export function CheckoutForm() {
             onCta={placeOrderNow}
             disabled={placing}
             sticky={false}
-            couponSlot={false}
+            couponSlot
             realCheckout
             authoritativeTotal={currentQuote?.total}
           />

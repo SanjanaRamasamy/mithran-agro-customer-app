@@ -3,6 +3,7 @@ import { CategoryGrid } from "@/components/home/category-grid";
 import { StorefrontProductSections } from "@/components/home/storefront-product-sections";
 import { SectionHeading } from "@/components/ui/section-heading";
 import { FarmerStories } from "@/components/home/farmer-stories";
+import { ShopByFarm } from "@/components/home/shop-by-farm";
 import { Testimonials } from "@/components/home/testimonials";
 import { TrustSection } from "@/components/home/home-sections";
 import { Newsletter } from "@/components/home/newsletter";
@@ -28,6 +29,17 @@ export default function HomePage() {
       </section>
 
       <StorefrontProductSections />
+
+      <section aria-label="Shop by farm">
+        <SectionHeading
+          eyebrow="Direct from verified growers"
+          title="Shop by farm"
+          subtitle="Explore independent partner farms and shop directly from their harvests"
+          viewAllHref="/farms"
+          viewAllLabel="View all farms"
+        />
+        <ShopByFarm />
+      </section>
 
       <section aria-label="Featured farmers">
         <SectionHeading

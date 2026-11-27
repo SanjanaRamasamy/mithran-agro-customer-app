@@ -10,7 +10,7 @@ class Mithranagroapp extends PaymentModule
     {
         $this->name = 'mithranagroapp';
         $this->tab = 'payments_gateways';
-        $this->version = '1.3.0';
+        $this->version = '1.6.0';
         $this->author = 'Mithran Agro';
         $this->need_instance = 0;
         $this->bootstrap = true;
@@ -280,7 +280,7 @@ class Mithranagroapp extends PaymentModule
             ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
         ];
 
-        foreach (array_merge($queries, self::farmTableQueries()) as $query) {
+        foreach (array_merge($queries, self::farmTableQueries(), self::marketplaceTableQueries(), self::operationalTableQueries(), self::deliveryNetworkTableQueries()) as $query) {
             if (!Db::getInstance()->execute($query)) {
                 return false;
             }
@@ -306,10 +306,15 @@ class Mithranagroapp extends PaymentModule
         return [
             "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_farm` (
                 `id_farm` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_vendor` INT UNSIGNED NOT NULL DEFAULT 0,
                 `slug` VARCHAR(128) CHARACTER SET ascii NOT NULL,
                 `name` VARCHAR(128) NOT NULL,
                 `owner_name` VARCHAR(128) NOT NULL DEFAULT '',
                 `location` VARCHAR(160) NOT NULL DEFAULT '',
+                `pickup_address` VARCHAR(500) NOT NULL DEFAULT '',
+                `pickup_pincode` VARCHAR(12) CHARACTER SET ascii NOT NULL DEFAULT '',
+                `pickup_lat` DECIMAL(10, 7) NULL,
+                `pickup_lng` DECIMAL(10, 7) NULL,
                 `short_description` VARCHAR(400) NOT NULL DEFAULT '',
                 `story` TEXT NOT NULL,
                 `logo_url` VARCHAR(500) NOT NULL DEFAULT '',
@@ -320,11 +325,14 @@ class Mithranagroapp extends PaymentModule
                 `is_verified` TINYINT(1) NOT NULL DEFAULT 0,
                 `verification_note` VARCHAR(255) NOT NULL DEFAULT '',
                 `active` TINYINT(1) NOT NULL DEFAULT 0,
+                `approval_status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'approved',
+                `rejection_reason` VARCHAR(500) NOT NULL DEFAULT '',
                 `position` INT UNSIGNED NOT NULL DEFAULT 0,
                 `date_add` DATETIME NOT NULL,
                 `date_upd` DATETIME NOT NULL,
                 PRIMARY KEY (`id_farm`),
                 UNIQUE KEY `slug` (`slug`),
+                KEY `id_vendor` (`id_vendor`),
                 KEY `active_position` (`active`, `position`)
             ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
 
@@ -334,6 +342,375 @@ class Mithranagroapp extends PaymentModule
                 `date_add` DATETIME NOT NULL,
                 PRIMARY KEY (`id_product`),
                 KEY `id_farm` (`id_farm`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+        ];
+    }
+
+    /**
+     * Multi-vendor marketplace tables (added in 1.4.0):
+     * vendors, farm product listings (independent pricing/stock/approval),
+     * approval audit trail, marketplace/farm coupons, and parent/sub-order splitting.
+     *
+     * @return string[]
+     */
+    public static function marketplaceTableQueries()
+    {
+        $engine = _MYSQL_ENGINE_;
+        $prefix = _DB_PREFIX_;
+
+        return [
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_vendor` (
+                `id_vendor` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_customer` INT UNSIGNED NOT NULL DEFAULT 0,
+                `business_name` VARCHAR(160) NOT NULL,
+                `slug` VARCHAR(128) CHARACTER SET ascii NOT NULL,
+                `email` VARCHAR(255) NOT NULL,
+                `phone` VARCHAR(32) NOT NULL DEFAULT '',
+                `status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'pending',
+                `rejection_reason` VARCHAR(500) NOT NULL DEFAULT '',
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_vendor`),
+                UNIQUE KEY `slug` (`slug`),
+                KEY `id_customer` (`id_customer`),
+                KEY `status` (`status`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_farm_listing` (
+                `id_listing` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_product` INT UNSIGNED NOT NULL,
+                `id_vendor` INT UNSIGNED NOT NULL,
+                `id_farm` INT UNSIGNED NOT NULL,
+                `selling_price` DECIMAL(20, 6) NOT NULL DEFAULT 0.000000,
+                `mrp` DECIMAL(20, 6) NOT NULL DEFAULT 0.000000,
+                `approved_discount_percent` DECIMAL(5, 2) NOT NULL DEFAULT 0.00,
+                `stock_quantity` INT UNSIGNED NOT NULL DEFAULT 0,
+                `min_order_qty` INT UNSIGNED NOT NULL DEFAULT 1,
+                `variations_json` TEXT NULL,
+                `product_condition` VARCHAR(64) NOT NULL DEFAULT 'fresh',
+                `fulfillment_category` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
+                `delivery_estimate` VARCHAR(120) NOT NULL DEFAULT '',
+                `delivery_available` TINYINT(1) NOT NULL DEFAULT 1,
+                `approval_status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'pending',
+                `rejection_reason` VARCHAR(500) NOT NULL DEFAULT '',
+                `active` TINYINT(1) NOT NULL DEFAULT 0,
+                `pending_price` DECIMAL(20, 6) NULL,
+                `pending_discount_percent` DECIMAL(5, 2) NULL,
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_listing`),
+                UNIQUE KEY `product_farm` (`id_product`, `id_farm`),
+                KEY `vendor_status` (`id_vendor`, `approval_status`),
+                KEY `product_active` (`id_product`, `approval_status`, `active`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_approval_audit` (
+                `id_audit` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `entity_type` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `entity_id` INT UNSIGNED NOT NULL,
+                `actor_id` INT UNSIGNED NOT NULL,
+                `actor_role` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `action` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `previous_status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT '',
+                `next_status` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `reason` VARCHAR(500) NOT NULL DEFAULT '',
+                `date_add` DATETIME NOT NULL,
+                PRIMARY KEY (`id_audit`),
+                KEY `entity_lookup` (`entity_type`, `entity_id`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_coupon` (
+                `id_coupon` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `code` VARCHAR(64) CHARACTER SET ascii NOT NULL,
+                `description` VARCHAR(255) NOT NULL DEFAULT '',
+                `type` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'percent',
+                `value` DECIMAL(20, 2) NOT NULL DEFAULT 0.00,
+                `min_order` DECIMAL(20, 2) NOT NULL DEFAULT 0.00,
+                `max_discount` DECIMAL(20, 2) NULL,
+                `id_farm` INT UNSIGNED NULL,
+                `starts_at` DATETIME NULL,
+                `expires_at` DATETIME NULL,
+                `stackable` TINYINT(1) NOT NULL DEFAULT 1,
+                `active` TINYINT(1) NOT NULL DEFAULT 1,
+                `date_add` DATETIME NOT NULL,
+                PRIMARY KEY (`id_coupon`),
+                UNIQUE KEY `code` (`code`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_suborder` (
+                `id_suborder` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_order` INT UNSIGNED NOT NULL,
+                `id_vendor` INT UNSIGNED NOT NULL DEFAULT 0,
+                `id_farm` INT UNSIGNED NOT NULL DEFAULT 0,
+                `farm_name` VARCHAR(160) NOT NULL DEFAULT '',
+                `status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'placed',
+                `subtotal` DECIMAL(20, 2) NOT NULL DEFAULT 0.00,
+                `discount` DECIMAL(20, 2) NOT NULL DEFAULT 0.00,
+                `total` DECIMAL(20, 2) NOT NULL DEFAULT 0.00,
+                `tracking_json` LONGTEXT NULL,
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_suborder`),
+                UNIQUE KEY `order_vendor_farm` (`id_order`, `id_vendor`, `id_farm`),
+                KEY `id_order` (`id_order`),
+                KEY `id_vendor` (`id_vendor`),
+                KEY `id_farm` (`id_farm`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_suborder_item` (
+                `id_suborder_item` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_suborder` INT UNSIGNED NOT NULL,
+                `id_order` INT UNSIGNED NOT NULL,
+                `id_product` INT UNSIGNED NOT NULL,
+                `id_listing` INT UNSIGNED NOT NULL DEFAULT 0,
+                `product_name` VARCHAR(255) NOT NULL,
+                `quantity` INT UNSIGNED NOT NULL,
+                `unit_price` DECIMAL(20, 2) NOT NULL,
+                `mrp` DECIMAL(20, 2) NOT NULL,
+                `line_total` DECIMAL(20, 2) NOT NULL,
+                PRIMARY KEY (`id_suborder_item`),
+                KEY `id_suborder` (`id_suborder`),
+                KEY `id_order` (`id_order`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+        ];
+    }
+
+    /**
+     * Operational App role auth & delivery management tables (added in 1.5.0).
+     * Shared by install() and upgrade/upgrade-1.5.0.php; idempotent.
+     *
+     * @return string[]
+     */
+    public static function operationalTableQueries()
+    {
+        $engine = _MYSQL_ENGINE_;
+        $prefix = _DB_PREFIX_;
+
+        return [
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_ops_user` (
+                `id_ops_user` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `role` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `id_customer` INT UNSIGNED NOT NULL DEFAULT 0,
+                `id_vendor` INT UNSIGNED NOT NULL DEFAULT 0,
+                `id_delivery_partner` INT UNSIGNED NOT NULL DEFAULT 0,
+                `email` VARCHAR(255) NOT NULL,
+                `password_hash` VARCHAR(255) NOT NULL,
+                `full_name` VARCHAR(160) NOT NULL,
+                `phone` VARCHAR(32) NOT NULL DEFAULT '',
+                `active` TINYINT(1) NOT NULL DEFAULT 1,
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_ops_user`),
+                UNIQUE KEY `email_role` (`email`, `role`),
+                KEY `role_active` (`role`, `active`),
+                KEY `id_vendor` (`id_vendor`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_ops_session` (
+                `id_ops_session` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_ops_user` INT UNSIGNED NOT NULL,
+                `role` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `password_fingerprint` CHAR(64) CHARACTER SET ascii NOT NULL DEFAULT '',
+                `token_hash` CHAR(64) CHARACTER SET ascii NOT NULL,
+                `expires_at` DATETIME NOT NULL,
+                `revoked` TINYINT(1) NOT NULL DEFAULT 0,
+                `date_add` DATETIME NOT NULL,
+                PRIMARY KEY (`id_ops_session`),
+                UNIQUE KEY `token_hash` (`token_hash`),
+                KEY `ops_user_active` (`id_ops_user`, `revoked`, `expires_at`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_delivery_partner` (
+                `id_delivery_partner` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_ops_user` INT UNSIGNED NOT NULL DEFAULT 0,
+                `full_name` VARCHAR(160) NOT NULL,
+                `email` VARCHAR(255) NOT NULL DEFAULT '',
+                `phone` VARCHAR(32) NOT NULL,
+                `vehicle_type` VARCHAR(64) NOT NULL DEFAULT '',
+                `service_zone` VARCHAR(160) NOT NULL DEFAULT '',
+                `status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'pending',
+                `availability_status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'available',
+                `max_active_orders` INT UNSIGNED NOT NULL DEFAULT 10,
+                `rejection_reason` VARCHAR(500) NOT NULL DEFAULT '',
+                `active` TINYINT(1) NOT NULL DEFAULT 0,
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_delivery_partner`),
+                KEY `status_active` (`status`, `active`),
+                KEY `email` (`email`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_delivery_assignment` (
+                `id_assignment` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_order` INT UNSIGNED NOT NULL,
+                `id_suborder` INT UNSIGNED NOT NULL,
+                `id_delivery_partner` INT UNSIGNED NOT NULL,
+                `status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'assigned',
+                `pickup_note` VARCHAR(255) NOT NULL DEFAULT '',
+                `delivery_note` VARCHAR(255) NOT NULL DEFAULT '',
+                `date_assigned` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_assignment`),
+                UNIQUE KEY `suborder_unique` (`id_suborder`),
+                KEY `partner_status` (`id_delivery_partner`, `status`),
+                KEY `id_order` (`id_order`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_delivery_history` (
+                `id_history` BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_assignment` INT UNSIGNED NOT NULL DEFAULT 0,
+                `id_order` INT UNSIGNED NOT NULL DEFAULT 0,
+                `id_suborder` INT UNSIGNED NOT NULL DEFAULT 0,
+                `id_batch` INT UNSIGNED NOT NULL DEFAULT 0,
+                `id_warehouse_dispatch` INT UNSIGNED NOT NULL DEFAULT 0,
+                `actor_id` INT UNSIGNED NOT NULL DEFAULT 0,
+                `actor_role` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `event_type` VARCHAR(48) CHARACTER SET ascii NOT NULL DEFAULT 'status_update',
+                `status` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `note` VARCHAR(255) NOT NULL DEFAULT '',
+                `date_add` DATETIME NOT NULL,
+                PRIMARY KEY (`id_history`),
+                KEY `assignment_lookup` (`id_assignment`, `date_add`),
+                KEY `order_lookup` (`id_order`, `date_add`),
+                KEY `suborder_lookup` (`id_suborder`, `date_add`),
+                KEY `batch_lookup` (`id_batch`, `date_add`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+        ];
+    }
+
+    /**
+     * Unified pincode-based parent-order delivery network, 24h Fresh Produce &
+     * Coimbatore Central Warehouse batch tables (added in 1.6.0).
+     * Shared by install() and upgrade/upgrade-1.6.0.php; purely additive.
+     *
+     * @return string[]
+     */
+    public static function deliveryNetworkTableQueries()
+    {
+        $engine = _MYSQL_ENGINE_;
+        $prefix = _DB_PREFIX_;
+
+        return [
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_delivery_zone` (
+                `id_zone` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `code` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `name` VARCHAR(160) NOT NULL,
+                `city` VARCHAR(120) NOT NULL DEFAULT '',
+                `district` VARCHAR(120) NOT NULL DEFAULT '',
+                `is_coimbatore_hub` TINYINT(1) NOT NULL DEFAULT 0,
+                `active` TINYINT(1) NOT NULL DEFAULT 1,
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_zone`),
+                UNIQUE KEY `code` (`code`),
+                KEY `active` (`active`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_serviceable_pincode` (
+                `id_pincode` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `pincode` VARCHAR(12) CHARACTER SET ascii NOT NULL,
+                `id_zone` INT UNSIGNED NOT NULL,
+                `area_name` VARCHAR(160) NOT NULL DEFAULT '',
+                `fresh_produce_eligible` TINYINT(1) NOT NULL DEFAULT 1,
+                `warehouse_eligible` TINYINT(1) NOT NULL DEFAULT 1,
+                `estimated_transit_hours` INT UNSIGNED NOT NULL DEFAULT 24,
+                `active` TINYINT(1) NOT NULL DEFAULT 1,
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_pincode`),
+                UNIQUE KEY `pincode` (`pincode`),
+                KEY `zone_active` (`id_zone`, `active`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_partner_pincode` (
+                `id_partner_pincode` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_delivery_partner` INT UNSIGNED NOT NULL,
+                `pincode` VARCHAR(12) CHARACTER SET ascii NOT NULL,
+                `active` TINYINT(1) NOT NULL DEFAULT 1,
+                `date_add` DATETIME NOT NULL,
+                PRIMARY KEY (`id_partner_pincode`),
+                UNIQUE KEY `partner_pincode` (`id_delivery_partner`, `pincode`),
+                KEY `pincode_active` (`pincode`, `active`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_order_delivery` (
+                `id_order_delivery` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_order` INT UNSIGNED NOT NULL,
+                `id_delivery_partner` INT UNSIGNED NOT NULL DEFAULT 0,
+                `delivery_pincode` VARCHAR(12) CHARACTER SET ascii NOT NULL DEFAULT '',
+                `assignment_mode` VARCHAR(16) CHARACTER SET ascii NOT NULL DEFAULT 'manual',
+                `status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'unassigned',
+                `assigned_by` INT UNSIGNED NOT NULL DEFAULT 0,
+                `date_assigned` DATETIME NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_order_delivery`),
+                UNIQUE KEY `order_unique` (`id_order`),
+                KEY `partner_status` (`id_delivery_partner`, `status`),
+                KEY `pincode_status` (`delivery_pincode`, `status`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_delivery_batch` (
+                `id_batch` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_order` INT UNSIGNED NOT NULL,
+                `id_order_delivery` INT UNSIGNED NOT NULL DEFAULT 0,
+                `batch_code` VARCHAR(64) CHARACTER SET ascii NOT NULL,
+                `category` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `origin_type` VARCHAR(32) CHARACTER SET ascii NOT NULL,
+                `status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'pending_collection',
+                `sla_deadline_at` DATETIME NULL,
+                `delivered_at` DATETIME NULL,
+                `proof_note` VARCHAR(255) NOT NULL DEFAULT '',
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_batch`),
+                UNIQUE KEY `order_category` (`id_order`, `category`),
+                KEY `order_delivery_lookup` (`id_order_delivery`, `status`),
+                KEY `category_status` (`category`, `status`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_batch_item` (
+                `id_batch_item` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_batch` INT UNSIGNED NOT NULL,
+                `id_order` INT UNSIGNED NOT NULL,
+                `id_suborder` INT UNSIGNED NOT NULL,
+                `id_suborder_item` INT UNSIGNED NOT NULL,
+                `id_product` INT UNSIGNED NOT NULL,
+                `id_vendor` INT UNSIGNED NOT NULL DEFAULT 0,
+                `id_farm` INT UNSIGNED NOT NULL DEFAULT 0,
+                `quantity` INT UNSIGNED NOT NULL,
+                `collection_status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'pending',
+                `seller_handover_at` DATETIME NULL,
+                `seller_handover_by` INT UNSIGNED NOT NULL DEFAULT 0,
+                `collected_at` DATETIME NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_batch_item`),
+                UNIQUE KEY `suborder_item_unique` (`id_suborder_item`),
+                KEY `batch_lookup` (`id_batch`, `collection_status`),
+                KEY `suborder_lookup` (`id_suborder`)
+            ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
+
+            "CREATE TABLE IF NOT EXISTS `{$prefix}mithranagro_warehouse_dispatch` (
+                `id_dispatch` INT UNSIGNED NOT NULL AUTO_INCREMENT,
+                `id_batch` INT UNSIGNED NOT NULL,
+                `id_order` INT UNSIGNED NOT NULL,
+                `origin_hub` VARCHAR(128) NOT NULL DEFAULT 'Coimbatore Central Warehouse',
+                `is_local_coimbatore` TINYINT(1) NOT NULL DEFAULT 0,
+                `destination_pincode` VARCHAR(12) CHARACTER SET ascii NOT NULL DEFAULT '',
+                `destination_area` VARCHAR(160) NOT NULL DEFAULT '',
+                `status` VARCHAR(32) CHARACTER SET ascii NOT NULL DEFAULT 'awaiting_packing',
+                `transport_carrier` VARCHAR(120) NOT NULL DEFAULT '',
+                `transport_reference` VARCHAR(120) NOT NULL DEFAULT '',
+                `dispatched_at` DATETIME NULL,
+                `arrived_at` DATETIME NULL,
+                `handed_over_at` DATETIME NULL,
+                `handed_over_by` INT UNSIGNED NOT NULL DEFAULT 0,
+                `notes` VARCHAR(500) NOT NULL DEFAULT '',
+                `date_add` DATETIME NOT NULL,
+                `date_upd` DATETIME NOT NULL,
+                PRIMARY KEY (`id_dispatch`),
+                UNIQUE KEY `batch_unique` (`id_batch`),
+                KEY `order_lookup` (`id_order`),
+                KEY `status_lookup` (`status`)
             ) ENGINE={$engine} DEFAULT CHARSET=utf8mb4",
         ];
     }

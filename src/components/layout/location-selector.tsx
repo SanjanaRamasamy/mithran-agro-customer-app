@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Check, MapPin, Plus, Store } from "lucide-react";
+import { Check, ChevronDown, MapPin, Plus, Truck } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { useAuth } from "@/contexts/AuthContext";
 import { readStorage, writeStorage } from "@/utils/storage";
@@ -10,36 +10,43 @@ import { useHydrated } from "@/hooks/useHydrated";
 import { cn } from "@/lib/utils";
 
 const GUEST_LOCATIONS = [
-  { id: "hsr", label: "HSR Layout, Bengaluru", pincode: "560102", sameDay: true },
-  { id: "indiranagar", label: "Indiranagar, Bengaluru", pincode: "560038", sameDay: true },
-  { id: "koramangala", label: "Koramangala, Bengaluru", pincode: "560034", sameDay: true },
-  { id: "whitefield", label: "Whitefield, Bengaluru", pincode: "560066", sameDay: true },
-  { id: "jayanagar", label: "Jayanagar, Bengaluru", pincode: "560041", sameDay: false },
+  { id: "chennai", label: "Chennai, Tamil Nadu", pincode: "600001" },
+  { id: "bengaluru", label: "Bengaluru, Karnataka", pincode: "560102" },
+  { id: "coimbatore", label: "Coimbatore, Tamil Nadu", pincode: "641001" },
+  { id: "madurai", label: "Madurai, Tamil Nadu", pincode: "625001" },
+  { id: "hyderabad", label: "Hyderabad, Telangana", pincode: "500001" },
+  { id: "kochi", label: "Kochi, Kerala", pincode: "682001" },
 ];
 
 /**
- * Header delivery-location selector:
- * - Signed-in customers see ONLY their actual saved customer addresses.
- * - Guests see the delivery area selector without exposing any customer addresses.
+ * Reference-aligned header delivery-location selector:
+ * - Signed-in customers see and switch among their saved delivery addresses.
+ * - Guests see "Select your location" until they choose or enter a city/locality.
  */
 export function LocationSelector({ className }: { className?: string }) {
   const hydrated = useHydrated();
   const { user, isAuthenticated, addresses } = useAuth();
   const [selectedAddressId, setSelectedAddressId] = useState<string>("");
-  const [guestLocationId, setGuestLocationId] = useState<string>("hsr");
+  const [guestLocationLabel, setGuestLocationLabel] = useState<string>("");
+  const [customLocation, setCustomLocation] = useState<string>("");
   const [open, setOpen] = useState(false);
 
   const addressStorageKey = user ? `mithran.selectedAddress.${user.id}` : "";
 
   useEffect(() => {
-    if (!hydrated || !isAuthenticated || !user) return;
-    const savedId = readStorage<string>(addressStorageKey, "");
-    const match = addresses.find((a) => a.id === savedId);
-    if (match) {
-      setSelectedAddressId(match.id);
+    if (!hydrated) return;
+    if (isAuthenticated && user) {
+      const savedId = readStorage<string>(addressStorageKey, "");
+      const match = addresses.find((a) => a.id === savedId);
+      if (match) {
+        setSelectedAddressId(match.id);
+      } else {
+        const fallback = addresses.find((a) => a.isDefault) ?? addresses[0];
+        setSelectedAddressId(fallback?.id ?? "");
+      }
     } else {
-      const fallback = addresses.find((a) => a.isDefault) ?? addresses[0];
-      setSelectedAddressId(fallback?.id ?? "");
+      const stored = readStorage<string>("agro.location.label", "");
+      if (stored) setGuestLocationLabel(stored);
     }
   }, [hydrated, isAuthenticated, user, addresses, addressStorageKey]);
 
@@ -50,16 +57,11 @@ export function LocationSelector({ className }: { className?: string }) {
         addresses[0]
       : null;
 
-  const activeGuestLocation =
-    GUEST_LOCATIONS.find(
-      (l) => l.id === (hydrated ? readStorage<string>("verdant.location", guestLocationId) : "hsr"),
-    ) ?? GUEST_LOCATIONS[0];
-
   const triggerLabel = isAuthenticated
     ? activeAddress
-      ? `${activeAddress.label} · ${activeAddress.city} (${activeAddress.pincode})`
-      : "Add delivery address"
-    : activeGuestLocation.label;
+      ? `${activeAddress.city}, ${activeAddress.state}`
+      : "Select your location"
+    : guestLocationLabel || "Select your location";
 
   const selectSavedAddress = (addressId: string) => {
     setSelectedAddressId(addressId);
@@ -67,9 +69,12 @@ export function LocationSelector({ className }: { className?: string }) {
     setOpen(false);
   };
 
-  const selectGuestLocation = (id: string) => {
-    setGuestLocationId(id);
-    writeStorage("verdant.location", id);
+  const selectGuestLocation = (label: string) => {
+    const clean = label.trim();
+    if (!clean) return;
+    setGuestLocationLabel(clean);
+    writeStorage("agro.location.label", clean);
+    setCustomLocation("");
     setOpen(false);
   };
 
@@ -77,20 +82,17 @@ export function LocationSelector({ className }: { className?: string }) {
     <Popover open={open} onOpenChange={setOpen}>
       <PopoverTrigger
         className={cn(
-          "group flex items-center gap-2 rounded-xl px-2.5 py-2 text-left transition hover:bg-forest-50",
+          "group inline-flex max-w-full items-center gap-1.5 rounded-full border border-forest-100 bg-white/85 px-3 py-1 text-left text-xs shadow-2xs transition hover:border-forest-300 hover:bg-forest-50/70",
           className,
         )}
         aria-label="Choose delivery location"
       >
-        <MapPin className="size-4 shrink-0 text-forest-700" aria-hidden />
-        <span className="min-w-0">
-          <span className="block text-[10px] font-medium uppercase tracking-wide text-graymute">
-            Deliver to
-          </span>
-          <span className="block max-w-[140px] truncate text-xs font-bold text-charcoal sm:max-w-[190px]">
-            {triggerLabel}
-          </span>
+        <Truck className="size-3.5 shrink-0 text-forest-700" aria-hidden />
+        <span className="hidden text-[11px] font-medium text-graymute sm:inline">Delivering to</span>
+        <span className="max-w-[130px] truncate font-bold text-forest-950 sm:max-w-[180px]">
+          {triggerLabel}
         </span>
+        <ChevronDown className="size-3 shrink-0 text-graymute transition group-hover:text-forest-800" aria-hidden />
       </PopoverTrigger>
 
       <PopoverContent align="start" sideOffset={8} className="glass-strong w-80 rounded-2xl p-2">
@@ -173,29 +175,52 @@ export function LocationSelector({ className }: { className?: string }) {
         ) : (
           <div>
             <p className="px-3 pb-2 pt-1.5 text-xs font-bold uppercase tracking-widest text-graymute">
-              Choose delivery area
+              Select delivery location
             </p>
-            <ul className="space-y-0.5" role="listbox" aria-label="Delivery areas">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                selectGuestLocation(customLocation);
+              }}
+              className="mb-2 flex gap-1.5 px-2"
+            >
+              <input
+                type="text"
+                value={customLocation}
+                onChange={(e) => setCustomLocation(e.target.value)}
+                placeholder="Enter city or locality..."
+                aria-label="Enter delivery city or locality"
+                className="h-9 flex-1 rounded-xl border border-forest-100 bg-white px-3 text-xs text-charcoal outline-none focus:border-forest-400"
+              />
+              <button
+                type="submit"
+                className="h-9 rounded-xl bg-forest-900 px-3 text-xs font-bold text-white transition hover:bg-forest-800"
+              >
+                Save
+              </button>
+            </form>
+            <ul className="max-h-56 space-y-0.5 overflow-y-auto" role="listbox" aria-label="Delivery areas">
               {GUEST_LOCATIONS.map((loc) => (
                 <li key={loc.id}>
                   <button
                     type="button"
                     role="option"
-                    aria-selected={loc.id === activeGuestLocation.id}
-                    onClick={() => selectGuestLocation(loc.id)}
+                    aria-selected={loc.label === guestLocationLabel}
+                    onClick={() => selectGuestLocation(loc.label)}
                     className={cn(
-                      "flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2.5 text-left transition",
-                      loc.id === activeGuestLocation.id ? "bg-forest-50 text-forest-900" : "hover:bg-soft",
+                      "flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left transition",
+                      loc.label === guestLocationLabel ? "bg-forest-50 text-forest-900" : "hover:bg-soft",
                     )}
                   >
-                    <span className="min-w-0">
-                      <span className="block truncate text-sm font-semibold text-charcoal">{loc.label}</span>
-                      <span className="block text-xs text-graymute">PIN {loc.pincode}</span>
-                    </span>
-                    {loc.sameDay && (
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-lime-soft px-2 py-0.5 text-[10px] font-bold text-lime-deep">
-                        <Store className="size-3" aria-hidden /> Same-day
+                    <span className="flex min-w-0 items-center gap-2">
+                      <MapPin className="size-3.5 shrink-0 text-forest-700" aria-hidden />
+                      <span className="min-w-0">
+                        <span className="block truncate text-sm font-semibold text-charcoal">{loc.label}</span>
+                        <span className="block text-[11px] text-graymute">PIN {loc.pincode}</span>
                       </span>
+                    </span>
+                    {loc.label === guestLocationLabel && (
+                      <Check className="size-4 shrink-0 text-forest-700" aria-hidden />
                     )}
                   </button>
                 </li>

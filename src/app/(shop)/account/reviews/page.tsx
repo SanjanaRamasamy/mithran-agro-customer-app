@@ -6,7 +6,7 @@ export default function AccountReviewsPage() {
     <ProtectedRoute>
       <EmptyAccountSection
         title="My reviews"
-        description="Review submission and review history are not connected to a customer backend in this demo."
+        description="You have not submitted any product reviews yet. Verified customer review submission will be enabled in an upcoming release."
         actionLabel="Browse products"
         actionHref="/search"
       />

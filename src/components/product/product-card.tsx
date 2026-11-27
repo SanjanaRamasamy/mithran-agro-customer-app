@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { memo } from "react";
 import { motion } from "framer-motion";
-import { Heart, ShoppingBasket, Eye, MapPin, Timer, Ruler, Palette, FlaskConical, Sprout, Package } from "lucide-react";
+import { BadgeCheck, Heart, ShoppingBasket, Eye, MapPin, Timer, Ruler, Palette, FlaskConical, Sprout, Package } from "lucide-react";
 import type { Product } from "@/types";
 import { useShoppingActions } from "@/hooks/useShoppingActions";
 import { useWishlist } from "@/contexts/WishlistContext";
@@ -249,7 +249,16 @@ function ProductCardInner({ product, view = "grid", className, priority }: Produ
                 </h3>
               </Link>
               {seller && (
-                <p className="mt-0.5 truncate text-xs text-graymute">by {seller.name}</p>
+                <p className="mt-0.5 flex flex-wrap items-center gap-1 truncate text-xs text-graymute">
+                  <span>by</span>
+                  <Link href={`/farms/${seller.slug}`} className="font-semibold text-forest-800 hover:underline">
+                    {seller.name}
+                  </Link>
+                  {seller.isVerified && (
+                    <BadgeCheck className="size-3.5 shrink-0 text-forest-700" aria-label="Verified farm" />
+                  )}
+                  {seller.location && <span className="truncate">· {seller.location}</span>}
+                </p>
               )}
               <KindMeta product={product} className="mt-0.5" />
               {kind === "agri-input" && <AgriSpec product={product} />}
@@ -353,9 +362,20 @@ function ProductCardInner({ product, view = "grid", className, priority }: Produ
       {/* Body */}
       <div className="flex flex-1 flex-col gap-1.5 p-3.5">
         {seller && (
-          <p className="text-[11px] font-semibold uppercase tracking-wide text-forest-600">
-            {seller.name}
-          </p>
+          <div className="flex flex-wrap items-center gap-1 text-[11px] font-semibold text-forest-700">
+            <Link
+              href={`/farms/${seller.slug}`}
+              className="truncate uppercase tracking-wide hover:underline"
+            >
+              {seller.name}
+            </Link>
+            {seller.isVerified && (
+              <BadgeCheck className="size-3.5 shrink-0 text-forest-700" aria-label="Verified farm" />
+            )}
+            {seller.location && (
+              <span className="truncate font-normal normal-case text-graymute">· {seller.location}</span>
+            )}
+          </div>
         )}
         <Link href={href} className="line-clamp-2 text-sm font-bold leading-snug text-charcoal hover:text-forest-800">
           {product.name}
